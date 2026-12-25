@@ -11,6 +11,7 @@ const KEY = "udl.settings";
 export const BROWSERS = ["chrome", "chromium", "firefox", "safari", "edge", "brave", "opera", "vivaldi"];
 export const AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac", "wav"];
 export const QUALITIES = ["best", "2160", "1440", "1080", "720", "480", "360"];
+export const FILE_NAMINGS = ["title", "channel_title", "date_title", "title_id"];
 export const MAX_CONNECTIONS = 64;
 export const MAX_CONCURRENCY = 5;
 
@@ -23,6 +24,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   mediaKind: "mp4",
   quality: "best",
   sound: true,
+  // Reading the clipboard is something people opt in to; the privacy policy says so.
+  watchClipboard: false,
   options: Object.freeze({
     no_watermark: true,
     subtitles: false,
@@ -32,6 +35,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     sponsorblock: false,
     cookies_browser: null,
     audio_format: "mp3",
+    file_naming: "title",
   }),
 });
 
@@ -60,6 +64,7 @@ export function sanitizeSettings(raw) {
     mediaKind: oneOf(s.mediaKind, ["mp4", "mp3"], d.mediaKind),
     quality: oneOf(s.quality, QUALITIES, d.quality),
     sound: bool(s.sound, d.sound),
+    watchClipboard: bool(s.watchClipboard, d.watchClipboard),
     options: {
       no_watermark: bool(o.no_watermark, d.options.no_watermark),
       subtitles: bool(o.subtitles, d.options.subtitles),
@@ -69,6 +74,7 @@ export function sanitizeSettings(raw) {
       sponsorblock: bool(o.sponsorblock, d.options.sponsorblock),
       cookies_browser: oneOf(o.cookies_browser, BROWSERS, null),
       audio_format: oneOf(o.audio_format, AUDIO_FORMATS, d.options.audio_format),
+      file_naming: oneOf(o.file_naming, FILE_NAMINGS, d.options.file_naming),
     },
   };
 }

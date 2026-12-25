@@ -11,20 +11,23 @@ use tauri::{AppHandle, Manager, Runtime, State, Window};
 use tauri_plugin_dialog::DialogExt;
 
 // Bundled desktop binaries; Android's engine ships its own.
-#[cfg(not(target_os = "android"))]
 mod accel;
 #[cfg(not(target_os = "android"))]
 mod binary_manager;
 mod commands;
 mod engine;
+#[cfg(not(target_os = "android"))]
+mod engine_update;
 mod loopback;
 mod router;
 mod selftest;
+mod session;
 mod snapshot;
 #[cfg(not(target_os = "android"))]
 mod torrent;
 mod jobs;
 mod metadata_cache;
+mod page_files;
 mod probe;
 mod proc;
 mod queue;
@@ -55,7 +58,10 @@ fn link_from_args(args: &[String]) -> Option<String> {
     args.iter()
         .find(|a| {
             let lower = a.to_ascii_lowercase();
-            lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("magnet:")
+            lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("magnet:")
+                || lower.ends_with(".torrent")
         })
         .cloned()
 }
@@ -89,13 +95,23 @@ async fn get_android_videos_dir<R: Runtime>(app_handle: AppHandle<R>) -> Result<
     }
 }
 
-/// Updates yt-dlp inside the Android engine. Extractors break whenever a site
-/// changes, and an APK cannot replace itself, so this is how Android keeps
-/// working between releases.
-#[cfg(target_os = "android")]
+/// Updates yt-dlp in place. Extractors break whenever a site changes, so this
+/// is how downloads keep working between app releases.
 #[tauri::command]
 async fn update_engine<R: Runtime>(app_handle: AppHandle<R>) -> Result<String, String> {
-    engine::on_engine(&app_handle, |engine| engine.update_ytdlp()).await?
+    if router::FILES_ONLY {
+        return Err("This edition updates through Google Play".into());
+    }
+    #[cfg(target_os = "android")]
+    {
+        engine::on_engine(&app_handle, |engine| engine.update_ytdlp()).await?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        tokio::task::spawn_blocking(move || engine_update::update(&app_handle))
+            .await
+            .map_err(|e| format!("The update could not run: {e}"))?
+    }
 }
 
 #[tauri::command]
@@ -111,7 +127,7 @@ async fn check_ffmpeg<R: Runtime>(app_handle: AppHandle<R>) -> Result<String, St
         let paths = binary_manager::resolve_paths(&app_handle)?;
         binary_manager::ensure_executable(&paths)?;
 
-        match Command::new(&paths.ffmpeg).arg("-version").output() {
+        match proc::hide_console(&mut Command::new(&paths.ffmpeg)).arg("-version").output() {
             Ok(output) => {
                 let version = String::from_utf8_lossy(&output.stdout);
                 Ok(format!(
@@ -135,18 +151,12 @@ async fn select_output_folder<R: Runtime>(app_handle: AppHandle<R>) -> Result<St
     }
     #[cfg(not(target_os = "android"))]
     {
-        use tauri_plugin_dialog::DialogExt;
-        // Use blocking approach for folder selection
-        let (tx, rx) = std::sync::mpsc::channel();
-        app_handle.dialog().file().pick_folder(move |folder_path| {
-            let _ = tx.send(folder_path);
-        });
-        // Wait for the dialog result with timeout
-        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-            Ok(Some(path)) => Ok(path.to_string()),
-            Ok(None) => Err("No folder selected".to_string()),
-            Err(_) => Err("Dialog timeout".to_string()),
-        }
+        // Waits as long as the person takes; off the async workers.
+        tokio::task::spawn_blocking(move || app_handle.dialog().file().blocking_pick_folder())
+            .await
+            .map_err(|e| format!("The folder dialog failed: {e}"))?
+            .map(|path| path.to_string())
+            .ok_or_else(|| "No folder selected".to_string())
     }
 }
 
@@ -177,12 +187,13 @@ async fn test_dependencies<R: Runtime>(app_handle: AppHandle<R>) -> Result<Strin
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 async fn test_dependencies<R: Runtime>(app_handle: AppHandle<R>) -> Result<String, String> {
-    let paths = binary_manager::resolve_paths(&app_handle)?;
+    let mut paths = binary_manager::resolve_paths(&app_handle)?;
     binary_manager::ensure_executable(&paths)?;
+    paths.yt_dlp = engine_update::preferred(&app_handle, paths.yt_dlp);
     let mut results = Vec::new();
 
     // Test yt-dlp (bundled)
-    match Command::new(&paths.yt_dlp).arg("--version").output() {
+    match proc::hide_console(&mut Command::new(&paths.yt_dlp)).arg("--version").output() {
         Ok(output) => {
             let version = String::from_utf8_lossy(&output.stdout);
             results.push(format!("✅ yt-dlp: {}", version.trim()));
@@ -193,7 +204,7 @@ async fn test_dependencies<R: Runtime>(app_handle: AppHandle<R>) -> Result<Strin
     }
 
     // Test aria2c (bundled)
-    match Command::new(&paths.aria2c).arg("--version").output() {
+    match proc::hide_console(&mut Command::new(&paths.aria2c)).arg("--version").output() {
         Ok(output) => {
             let version = String::from_utf8_lossy(&output.stdout);
             results.push(format!(
@@ -248,6 +259,13 @@ async fn runner_context<R: Runtime>(
 ) -> Result<runner::RunnerContext, String> {
     let settings = window.state::<commands::SharedEngineSettings>().inner().clone();
     let rate_limit = settings.rate_limit.load(Ordering::Relaxed);
+    let accel = runner::AccelContext {
+        settings: accel::Settings {
+            connections: settings.connections.load(Ordering::Relaxed),
+            min_split: accel::MIN_SPLIT,
+        },
+        limiter: settings.limiter.clone(),
+    };
     #[cfg(target_os = "android")]
     {
         // Waits out the engine's first-launch unpack, so a job is never
@@ -258,6 +276,7 @@ async fn runner_context<R: Runtime>(
                 ca_bundle: info.ca_bundle,
                 temp_dir: info.temp_dir,
             },
+            accel,
             concurrency: concurrency.max(1),
             rate_limit,
         })
@@ -272,17 +291,11 @@ async fn runner_context<R: Runtime>(
                 ffmpeg: paths.ffmpeg.to_string_lossy().into_owned(),
                 js_runtime: js_runtime.map(|rt| rt.flag_value()),
             },
-            yt_dlp: paths.yt_dlp,
+            yt_dlp: engine_update::preferred(window.app_handle(), paths.yt_dlp),
             binaries_dir: paths.dir,
             aria2c: paths.aria2c,
             ca_bundle: paths.ca_cert.map(|p| p.to_string_lossy().into_owned()),
-            accel: runner::AccelContext {
-                settings: accel::Settings {
-                    connections: settings.connections.load(Ordering::Relaxed),
-                    min_split: accel::MIN_SPLIT,
-                },
-                limiter: settings.limiter.clone(),
-            },
+            accel,
             concurrency: concurrency.max(1),
             rate_limit,
         })
@@ -307,9 +320,15 @@ async fn enqueue_job<R: Runtime>(
     options: Option<ytdlp::MediaOptions>,
 ) -> Result<jobs::JobId, String> {
     let url = url.trim().to_string();
-    let kind = kind.unwrap_or_else(|| router::classify(&url));
+    let kind = match kind {
+        Some(kind) if !router::FILES_ONLY => kind,
+        _ => router::classify(&url),
+    };
     if kind == router::LinkKind::Search {
         return Err("That is not a link. Search for it instead, or paste the full address.".into());
+    }
+    if router::FILES_ONLY && kind == router::LinkKind::Media {
+        return Err(router::FILES_ONLY_REFUSAL.into());
     }
     let options = options.unwrap_or_default().validated()?;
     if output_folder.trim().is_empty() {
@@ -393,14 +412,23 @@ async fn cancel_job<R: Runtime>(
     concurrency_state: State<'_, ConcurrencyState>,
     job_id: jobs::JobId,
 ) -> Result<(), String> {
-    let was_running = {
+    let (was_running, idle) = {
         // Lock scope: map writes only — `cancel` hands the kill and the reap
         // to a detached thread precisely so this does not block.
         let mut reg = registry.lock().unwrap();
         let was_running = is_running(&reg, &job_id);
+        // Paused, or waiting its turn after a resume: no run will clean up its
+        // partial files. One that is still winding down cleans up itself.
+        let idle = reg.get(&job_id).filter(|j| !j.status.is_terminal() && !reg.has_run(&job_id));
         reg.cancel(&job_id);
-        was_running
+        (was_running, idle)
     };
+    if let Some(job) = idle {
+        match runner_context(&window, concurrency_state.load(Ordering::Relaxed)).await {
+            Ok(ctx) => runner::discard_partials(&ctx, &job),
+            Err(e) => eprintln!("Could not clear the partial files of job {job_id}: {e}"),
+        }
+    }
     stop_engine_job(&window, &job_id, was_running).await;
     runner::emit_job(&window, registry.inner(), &job_id);
     repump(&window, &registry, &concurrency_state).await;
@@ -449,7 +477,8 @@ async fn resume_job<R: Runtime>(
 
 /// Whether a job has a yt-dlp invocation that a cancel or pause must stop.
 fn is_running(reg: &jobs::JobRegistry, id: &jobs::JobId) -> bool {
-    reg.get(id).is_some_and(|job| job.status.is_active())
+    // The native engine watches its own stop flag.
+    reg.get(id).is_some_and(|job| job.status.is_active() && job.kind != router::LinkKind::File)
 }
 
 /// Stops the engine's process for a job the registry just cancelled or paused.
@@ -468,6 +497,110 @@ async fn stop_engine_job<R: Runtime>(window: &Window<R>, id: &jobs::JobId, was_r
     }
     #[cfg(not(target_os = "android"))]
     let _ = (window, id, was_running);
+}
+
+/// Pauses every download that is waiting or running.
+#[tauri::command]
+async fn pause_all<R: Runtime>(
+    window: Window<R>,
+    registry: State<'_, jobs::SharedJobs>,
+) -> Result<(), String> {
+    let paused = {
+        // Lock scope: one pass over the list. All of them in one scope, so no
+        // freed slot starts the next job half-way through.
+        let mut reg = registry.lock().unwrap();
+        let ids: Vec<_> = reg
+            .list()
+            .into_iter()
+            .filter(|j| !j.status.is_terminal() && j.status != jobs::JobStatus::Paused)
+            .map(|j| j.id)
+            .collect();
+        ids.into_iter()
+            .map(|id| {
+                let was_running = is_running(&reg, &id);
+                queue::pause(&mut reg, &id);
+                (id, was_running)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (id, was_running) in paused {
+        stop_engine_job(&window, &id, was_running).await;
+        runner::emit_job(&window, registry.inner(), &id);
+    }
+    Ok(())
+}
+
+/// Puts every paused download back in the queue.
+#[tauri::command]
+async fn resume_all<R: Runtime>(
+    window: Window<R>,
+    registry: State<'_, jobs::SharedJobs>,
+    concurrency_state: State<'_, ConcurrencyState>,
+) -> Result<(), String> {
+    let resumed = {
+        // Lock scope: one status write per paused job.
+        let mut reg = registry.lock().unwrap();
+        let ids: Vec<_> =
+            reg.list().into_iter().filter(|j| j.status == jobs::JobStatus::Paused).map(|j| j.id).collect();
+        ids.iter().for_each(|id| queue::resume(&mut reg, id));
+        ids
+    };
+    for id in &resumed {
+        runner::emit_job(&window, registry.inner(), id);
+    }
+    repump(&window, &registry, &concurrency_state).await;
+    Ok(())
+}
+
+/// Takes one finished, failed or cancelled job off the list. Its file stays.
+#[tauri::command]
+fn remove_job<R: Runtime>(window: Window<R>, registry: State<'_, jobs::SharedJobs>, job_id: jobs::JobId) {
+    use tauri::Emitter;
+    if registry.lock().unwrap().remove(&job_id) {
+        let _ = window.emit("jobs-cleared", [job_id]);
+    }
+}
+
+/// Opens a finished download in the app the system uses for it. Takes a job,
+/// not a path, so the interface can only ever open files it downloaded.
+#[tauri::command]
+async fn open_job<R: Runtime>(
+    app_handle: AppHandle<R>,
+    registry: State<'_, jobs::SharedJobs>,
+    job_id: jobs::JobId,
+) -> Result<(), String> {
+    let path = { registry.lock().unwrap().get(&job_id) }
+        .and_then(|job| job.output_path)
+        .ok_or("That download has no file")?;
+    if !path.exists() {
+        return Err("The file is no longer there. It was moved or deleted.".into());
+    }
+    let path = path.to_string_lossy().into_owned();
+    #[cfg(target_os = "android")]
+    {
+        engine::on_engine(&app_handle, move |engine| engine.open_file(&path)).await?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app_handle.opener().open_path(path, None::<&str>).map_err(|e| format!("The file could not be opened: {e}"))
+    }
+}
+
+/// Applies "downloads at once" right away instead of at the next download.
+#[tauri::command]
+async fn set_concurrency<R: Runtime>(
+    window: Window<R>,
+    registry: State<'_, jobs::SharedJobs>,
+    concurrency_state: State<'_, ConcurrencyState>,
+    concurrency: u32,
+) -> Result<(), String> {
+    concurrency_state.store(concurrency.max(1), Ordering::Relaxed);
+    let waiting = { !registry.lock().unwrap().queued_ids().is_empty() };
+    if waiting {
+        repump(&window, &registry, &concurrency_state).await;
+    }
+    Ok(())
 }
 
 /// Re-runs the scheduler after a command changed how many slots are free.
@@ -507,7 +640,11 @@ fn open_main_window<R: Runtime>(
         .first()
         .cloned()
         .ok_or("tauri.conf.json defines no window")?;
-    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
+    // Read by the interface before it draws, so the Play edition never shows
+    // controls it does not have.
+    let edition = if router::FILES_ONLY { "play" } else { "full" };
+    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+        .initialization_script(format!("window.__UDL_EDITION__ = \"{edition}\";"));
     #[cfg(desktop)]
     let builder = builder.focused(!quiet);
     #[cfg(desktop)]
@@ -572,12 +709,28 @@ pub fn run() {
     let mode = selftest::mode_from_args(&args);
     let selftest_state: selftest::SharedSelfTest = Arc::new(Mutex::new(None));
 
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // First, as the plugin asks: a second launch hands its link to the running
+    // app and exits, instead of two apps writing one download list.
+    #[cfg(desktop)]
+    let builder = if mode == selftest::Mode::Normal {
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            use tauri::Emitter;
+            show_main_window(app);
+            if let Some(link) = link_from_args(args.get(1..).unwrap_or_default()) {
+                let _ = app.emit("shared-url", link);
+            }
+        }))
+    } else {
+        builder
+    };
+    let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(job_registry)
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(job_registry.clone())
         .manage(concurrency_state)
         .manage(metadata_cache)
         .manage(commands::new_engine_settings())
@@ -589,51 +742,30 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init());
 
-    // The two command lists are spelled out separately because
-    // `generate_handler!` cannot take a `#[cfg]` on an individual entry.
     #[cfg(target_os = "android")]
-    let builder = builder
-        .plugin(tauri_plugin_udl_engine::init())
-        .invoke_handler(tauri::generate_handler![
-            select_output_folder,
-            test_dependencies,
-            check_ffmpeg,
-            get_shared_url,
-            get_android_videos_dir,
-            update_engine,
-            enqueue_job,
-            list_jobs,
-            cancel_job,
-            pause_job,
-            resume_job,
-            probe::resolve_preview,
-            probe::fetch_preview_proxy,
-            commands::classify_link,
-            commands::inspect_link,
-            commands::search_media,
-            commands::get_engine_settings,
-            commands::set_engine_settings,
-            commands::clear_finished,
-            selftest::selftest_config,
-            selftest::selftest_finish,
-            selftest::selftest_snapshot
-        ]);
+    let builder = builder.plugin(tauri_plugin_udl_engine::init());
 
-    #[cfg(not(target_os = "android"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         select_output_folder,
         test_dependencies,
         check_ffmpeg,
         get_shared_url,
         get_android_videos_dir,
+        update_engine,
         enqueue_job,
         list_jobs,
         cancel_job,
         pause_job,
         resume_job,
+        pause_all,
+        resume_all,
+        remove_job,
+        open_job,
+        set_concurrency,
         probe::resolve_preview,
         probe::fetch_preview_proxy,
         commands::classify_link,
+        page_files::find_page_files,
         commands::inspect_link,
         commands::search_media,
         commands::get_engine_settings,
@@ -644,8 +776,20 @@ pub fn run() {
         selftest::selftest_snapshot
     ]);
 
+    // Check runs use a throwaway list, never the person's own.
+    let keep_session = mode == selftest::Mode::Normal;
+    let quit_registry = job_registry.clone();
+
     builder
         .setup(move |_app| {
+            // Before the window, whose first act is to ask for the list.
+            if keep_session {
+                let path = _app.path().app_data_dir()?.join(session::FILE_NAME);
+                {
+                    job_registry.lock().unwrap().restore(session::load(&path));
+                }
+                session::autosave(path, job_registry.clone());
+            }
             open_main_window(_app, &mode, &selftest_state)?;
             #[cfg(not(target_os = "android"))]
             let app = _app;
@@ -661,10 +805,7 @@ pub fn run() {
                     .tooltip("U-Download")
                     .on_menu_event(|app, event| {
                         if event.id.as_ref() == "show" {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
+                            show_main_window(app);
                         } else if event.id.as_ref() == "quit" {
                             let app_handle = app.clone();
                             app.dialog()
@@ -688,19 +829,53 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|_window, event| match event {
-            tauri::WindowEvent::CloseRequested { .. } => {
-                #[cfg(not(target_os = "android"))]
-                {
-                    let _ = _window.hide();
-                }
-                #[cfg(target_os = "android")]
-                {
-                    // Let Android handle back/close normally
+        // Closing the window leaves downloads running: it hides, and the tray,
+        // the Dock or a second launch brings it back. Without `prevent_close`
+        // the window is destroyed, and losing its last window ends the app.
+        // Check runs have no tray to come back from, and Android closes as usual.
+        .on_window_event(move |_window, _event| {
+            #[cfg(desktop)]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
+                if keep_session {
+                    api.prevent_close();
+                    if let Err(e) = _window.hide() {
+                        eprintln!("Could not hide the window: {e}");
+                    }
                 }
             }
-            _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(move |_app, event| match event {
+            // Closing the window only hides it; the Dock icon brings it back.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => show_main_window(_app),
+            tauri::RunEvent::Exit => quit(_app, &quit_registry, keep_session),
+            _ => {}
+        });
+}
+
+#[cfg(desktop)]
+fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Ends every downloader process and saves the list. The downloaders run in
+/// process groups of their own and would carry on without the app.
+fn quit<R: Runtime>(app: &AppHandle<R>, jobs: &jobs::SharedJobs, keep_session: bool) {
+    let children = { jobs.lock().unwrap().stop_all() };
+    for mut child in children {
+        proc::kill_tree(&mut child);
+        let _ = child.wait();
+    }
+    if keep_session {
+        match app.path().app_data_dir() {
+            Ok(dir) => session::save(&dir.join(session::FILE_NAME), jobs),
+            Err(e) => eprintln!("session: no data folder to save the download list in: {e}"),
+        }
+    }
 }

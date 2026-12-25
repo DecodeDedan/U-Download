@@ -22,6 +22,14 @@ pub fn sidecar_for(part: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Whether the partial file beside this resume file is a download of `url`.
+pub fn belongs_to(sidecar: &Path, url: &str) -> bool {
+    std::fs::read_to_string(sidecar)
+        .ok()
+        .and_then(|text| serde_json::from_str::<ResumeFile>(&text).ok())
+        .is_some_and(|saved| saved.url == url)
+}
+
 /// The saved plan, if it is for this URL and this exact size. Anything else
 /// (missing, corrupt, a different file) means start from zero.
 pub fn load(sidecar: &Path, url: &str, total: u64) -> Option<Plan> {

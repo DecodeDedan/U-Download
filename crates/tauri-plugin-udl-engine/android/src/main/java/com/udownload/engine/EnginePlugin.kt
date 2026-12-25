@@ -2,15 +2,18 @@ package com.udownload.engine
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.util.Log
+import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -18,20 +21,11 @@ import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
-import com.yausername.aria2c.Aria2c
-import com.yausername.ffmpeg.FFmpeg
-import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLException
-import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
-import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.locks.ReentrantReadWriteLock
-import kotlin.concurrent.read
-import kotlin.concurrent.write
 
 @InvokeArg
 class SubscribeArgs {
@@ -56,7 +50,8 @@ class PathArgs {
 }
 
 /**
- * Wraps youtubedl-android for the Rust job queue.
+ * The Android half of the Rust job queue: the share sheet, storage, the
+ * foreground service, and [MediaEngine], which differs per edition.
  *
  * Tauri runs these commands on the main thread, so everything that touches
  * the engine is handed to [executor]; the Rust caller is a worker thread that
@@ -67,34 +62,17 @@ class EnginePlugin(private val activity: Activity) : Plugin(activity) {
     private val executor: ExecutorService = Executors.newCachedThreadPool()
     private val context get() = activity.applicationContext
 
-    /** The one-time unpack of Python and yt-dlp; seconds on first launch. */
+    private val media by lazy { MediaEngine(context) }
     private lateinit var ready: Future<Unit>
 
     @Volatile private var channel: Channel? = null
     @Volatile private var pendingShare: String? = null
 
-    /**
-     * Ids cancelled before their process existed. youtubedl-android can only
-     * destroy a registered process, so a cancel landing between the Rust claim
-     * and `execute` registering the process would otherwise be lost.
-     */
-    private val cancelled: MutableSet<String> = Collections.synchronizedSet(HashSet())
-
-    /**
-     * Running yt-dlp invocations hold the read side; an update holds the write
-     * side, because it replaces the yt-dlp file those processes are reading.
-     */
-    private val ytdlpFile = ReentrantReadWriteLock()
-
     /** True once the frontend has pulled the cold-start share; later shares are pushed. */
     @Volatile private var webviewListening = false
 
     override fun load(webView: WebView) {
-        ready = executor.submit(Callable {
-            YoutubeDL.getInstance().init(context)
-            FFmpeg.getInstance().init(context)
-            Aria2c.getInstance().init(context)
-        })
+        ready = executor.submit(Callable { media.prepare() })
         requestLegacyStorageIfNeeded()
         // Cold start from the share sheet: the intent that launched us.
         handleShare(activity.intent)
@@ -133,10 +111,6 @@ class EnginePlugin(private val activity: Activity) : Plugin(activity) {
         return File(downloads, "U-Download").apply { mkdirs() }
     }
 
-    /** Where youtubedl-android unpacks Python's CA bundle; aria2c needs it explicitly. */
-    private fun caBundle(): File =
-        File(context.noBackupFilesDir, "youtubedl-android/packages/python/usr/etc/tls/cert.pem")
-
     @Command
     fun subscribe(invoke: Invoke) {
         channel = invoke.parseArgs(SubscribeArgs::class.java).channel
@@ -158,10 +132,10 @@ class EnginePlugin(private val activity: Activity) : Plugin(activity) {
                 ready.get()
                 invoke.resolve(
                     JSObject()
-                        .put("caBundle", caBundle().absolutePath)
+                        .put("caBundle", media.caBundle())
                         .put("defaultOutputDir", outputDir().absolutePath)
                         .put("tempDir", File(context.cacheDir, "downloads").apply { mkdirs() }.absolutePath)
-                        .put("ytdlpVersion", YoutubeDL.getInstance().version(context) ?: "unknown")
+                        .put("ytdlpVersion", media.version())
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "engine init failed", e)
@@ -173,63 +147,41 @@ class EnginePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun execute(invoke: Invoke) {
         val args = invoke.parseArgs(ExecuteArgs::class.java)
-        executor.execute { ytdlpFile.read { run(invoke, args) } }
-    }
-
-    private fun run(invoke: Invoke, args: ExecuteArgs) {
-        val jobId = args.jobId
-        try {
-            ready.get()
-        } catch (e: Exception) {
-            invoke.resolve(failed(e.cause?.message ?: e.message ?: "engine init failed"))
-            return
-        }
-        if (cancelled.remove(jobId)) {
-            invoke.resolve(JSObject().put("status", "cancelled"))
-            return
-        }
-
-        val engine = YoutubeDL.getInstance()
-        val request = YoutubeDLRequest(emptyList<String>()).addCommands(args.args.toList())
-        DownloadService.acquire(context)
-        try {
-            val response = engine.execute(
-                request,
-                jobId,
-                redirectErrorStream = args.mergeStderr
-            ) { _, _, line ->
-                if (cancelled.contains(jobId)) engine.destroyProcessById(jobId)
-                channel?.send(JSObject().put("kind", "line").put("jobId", jobId).put("line", line))
+        executor.execute {
+            try {
+                ready.get()
+            } catch (e: Exception) {
+                invoke.resolve(failed(e.cause?.message ?: e.message ?: "engine init failed"))
+                return@execute
             }
-            invoke.resolve(JSObject().put("status", "completed").put("stdout", response.out))
-        } catch (e: YoutubeDL.CanceledException) {
-            invoke.resolve(JSObject().put("status", "cancelled"))
-        } catch (e: YoutubeDLException) {
-            // A process killed by `cancel` exits non-zero; report it as such.
-            if (cancelled.contains(jobId)) {
-                invoke.resolve(JSObject().put("status", "cancelled"))
-            } else {
-                invoke.resolve(failed(e.message ?: ""))
-            }
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            invoke.resolve(JSObject().put("status", "cancelled"))
-        } catch (e: Exception) {
-            Log.e(TAG, "job $jobId crashed", e)
-            invoke.resolve(failed(e.message ?: e.javaClass.simpleName))
-        } finally {
-            cancelled.remove(jobId)
-            DownloadService.release(context)
+            invoke.resolve(media.execute(args) { line ->
+                channel?.send(JSObject().put("kind", "line").put("jobId", args.jobId).put("line", line))
+            })
         }
     }
-
-    private fun failed(message: String) = JSObject().put("status", "failed").put("message", message)
 
     @Command
     fun cancel(invoke: Invoke) {
-        val jobId = invoke.parseArgs(JobArgs::class.java).jobId
-        cancelled.add(jobId)
-        YoutubeDL.getInstance().destroyProcessById(jobId)
+        media.cancel(invoke.parseArgs(JobArgs::class.java).jobId)
+        invoke.resolve()
+    }
+
+    @Command
+    fun forgetCancel(invoke: Invoke) {
+        media.forgetCancel(invoke.parseArgs(JobArgs::class.java).jobId)
+        invoke.resolve()
+    }
+
+    /** Held by the Rust engine for as long as one of its downloads runs. */
+    @Command
+    fun keepAwake(invoke: Invoke) {
+        DownloadService.acquire(context)
+        invoke.resolve()
+    }
+
+    @Command
+    fun letSleep(invoke: Invoke) {
+        DownloadService.release(context)
         invoke.resolve()
     }
 
@@ -241,14 +193,31 @@ class EnginePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun openFile(invoke: Invoke) {
+        val file = File(invoke.parseArgs(PathArgs::class.java).path)
+        val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+        try {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            activity.startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, type)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            )
+            invoke.resolve()
+        } catch (e: ActivityNotFoundException) {
+            invoke.reject("No app on this phone opens .${file.extension} files")
+        } catch (e: Exception) {
+            Log.e(TAG, "could not open $file", e)
+            invoke.reject("The file could not be opened")
+        }
+    }
+
+    @Command
     fun updateYtdlp(invoke: Invoke) {
         executor.execute {
             try {
                 ready.get()
-                ytdlpFile.write {
-                    YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
-                }
-                invoke.resolve(JSObject().put("version", YoutubeDL.getInstance().version(context) ?: "unknown"))
+                invoke.resolve(JSObject().put("version", media.update()))
             } catch (e: Exception) {
                 Log.e(TAG, "yt-dlp update failed", e)
                 invoke.reject(e.message ?: "update failed")
@@ -261,3 +230,5 @@ class EnginePlugin(private val activity: Activity) : Plugin(activity) {
         private const val STORAGE_REQUEST = 4101
     }
 }
+
+internal fun failed(message: String): JSObject = JSObject().put("status", "failed").put("message", message)

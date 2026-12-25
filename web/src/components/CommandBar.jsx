@@ -1,3 +1,5 @@
+import { readText } from "@tauri-apps/plugin-clipboard-manager";
+import { extractLinks } from "../lib/links";
 import { IconDownload, IconFolder, IconPaste, IconSearch } from "./icons";
 
 const KIND_LABELS = {
@@ -18,20 +20,33 @@ export default function CommandBar({
   hint,
   folderLabel,
   canPickFolder,
+  placeholder,
+  canSearch,
   onChange,
+  onPasteMany,
   onSubmit,
   onPickFolder,
 }) {
-  const isSearch = kind === "search";
+  const isSearch = canSearch && kind === "search";
   const empty = value.trim() === "";
 
   const paste = async () => {
     try {
-      const text = await navigator.clipboard.readText();
-      if (text) onChange(text.trim());
+      const text = await readText();
+      const links = extractLinks(text);
+      if (links.length > 1) onPasteMany(links);
+      else if (text) onChange(links[0] ?? text.trim());
     } catch (error) {
       console.error("Clipboard is not available here:", error);
     }
+  };
+
+  // A one-line field glues pasted lines together, so a list is caught first.
+  const pasteInto = (event) => {
+    const links = extractLinks(event.clipboardData?.getData("text"));
+    if (links.length < 2) return;
+    event.preventDefault();
+    onPasteMany(links);
   };
 
   const submit = (event) => {
@@ -42,7 +57,7 @@ export default function CommandBar({
   return (
     <form className="command" onSubmit={submit} aria-label="Add a download">
       <div className="command__row">
-        <label htmlFor="command-input" className="sr-only">Link or search words</label>
+        <label htmlFor="command-input" className="sr-only">{canSearch ? "Link or search words" : "Link"}</label>
         <div className="command__field">
           <span className="command__glyph" aria-hidden="true">
             {isSearch && !empty ? <IconSearch size={18} /> : <IconDownload size={18} />}
@@ -56,12 +71,13 @@ export default function CommandBar({
             autoComplete="off"
             autoCorrect="off"
             spellCheck={false}
-            placeholder="Paste a video, file, torrent or magnet link, or search"
+            placeholder={placeholder}
             value={value}
             onChange={(e) => onChange(e.target.value)}
+            onPaste={pasteInto}
             aria-describedby="command-hint"
           />
-          {!empty && (
+          {!empty && (canSearch || kind === "file") && (
             <span className={`chip chip--${kind}`} data-testid="kind-chip">{KIND_LABELS[kind]}</span>
           )}
           <button type="button" className="icon-btn command__paste" onClick={paste} aria-label="Paste from clipboard" title="Paste">

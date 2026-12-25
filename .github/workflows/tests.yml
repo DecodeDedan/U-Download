@@ -1,0 +1,82 @@
+name: tests
+
+# Runs the suites and the app itself on every desktop system. Releases go out to
+# installed copies by themselves, so a change has to pass here before it is
+# tagged.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            binary_platform: linux-x64
+          - platform: macos-latest
+            binary_platform: macos-arm64
+          - platform: windows-latest
+            binary_platform: windows-x64
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        if: startsWith(matrix.platform, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix web
+
+      - name: Test the interface
+        run: npm test --prefix web
+
+      - name: Fetch bundled binaries
+        shell: bash
+        run: bash scripts/fetch-binaries.sh ${{ matrix.binary_platform }}
+
+      - name: Build the interface
+        run: npm run build
+
+      - name: Test the engine
+        run: cargo test --lib
+
+      - name: Build the app
+        run: cargo build
+
+      # The app opens its own window, downloads a file through the real
+      # interface and checks every byte.
+      - name: Run the app's self-test
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          APP=target/debug/u-download
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a "$APP" --self-test selftest.json
+          else
+            "$APP" --self-test selftest.json
+          fi
+          node -e '
+            const { steps } = JSON.parse(require("fs").readFileSync("selftest.json", "utf8"));
+            for (const s of steps) console.log(s.passed ? "ok  " : "FAIL", s.step, "-", s.detail);
+            process.exit(steps.length > 0 && steps.every((s) => s.passed) ? 0 : 1);'

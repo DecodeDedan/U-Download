@@ -30,6 +30,12 @@ function Glyph({ size = 20, className = '', children, ...rest }) {
   );
 }
 
+export const IconOpen = (props) => (
+  <Glyph {...props}>
+    <path d="M13.5 5H19v5.5M19 5l-8.5 8.5M10 6H6.5A1.5 1.5 0 0 0 5 7.5v10A1.5 1.5 0 0 0 6.5 19h10a1.5 1.5 0 0 0 1.5-1.5V14" />
+  </Glyph>
+);
+
 export const IconChevronDown = (props) => (
   <Glyph {...props}>
     <path d="M6 9.5 12 15.5 18 9.5" />

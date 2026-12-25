@@ -3,6 +3,8 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { downloadDir, videoDir } from "@tauri-apps/api/path";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   isPermissionGranted as notifGranted,
@@ -17,6 +19,7 @@ import CommandBar from "./components/CommandBar";
 import { itemsSpec } from "./components/LinkPreview";
 import Studio from "./components/Studio";
 import ThroughputCore from "./components/ThroughputCore";
+import PageFiles from "./components/PageFiles";
 import TaskList from "./components/TaskList";
 import SearchView from "./components/SearchView";
 import SettingsView from "./components/SettingsView";
@@ -26,8 +29,10 @@ import { APK_DOWNLOAD_URL } from "./lib/mobileRelease";
 import { formatChoice, loadSettings, saveSettings } from "./lib/settings";
 import { runSelfTestIfRequested } from "./lib/selftest";
 import { rise } from "./lib/motion";
+import { filesOnly } from "./lib/edition";
+import { droppedTorrents, linkToOffer } from "./lib/links";
 
-const ENGINE_UPDATE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+const ENGINE_UPDATE_INTERVAL_MS = 3 * 24 * 60 * 60 * 1000;
 const CLASSIFY_DELAY_MS = 120;
 const INSPECT_DELAY_MS = 650;
 const NOTICE_MS = 4000;
@@ -54,9 +59,23 @@ function notify(title, body) {
 
 const firstLine = (error) => String(error).split("\n")[0].slice(0, 240);
 
+const PLACEHOLDER = filesOnly
+  ? "Paste a link to a file or a page"
+  : isAndroid
+    ? "Paste a video or file link, or search"
+    : "Paste a video, file, torrent or magnet link, or search";
+const EMPTY_HINT = filesOnly
+  ? "Paste a link above, or share one to U-Download. A page works too: its files are listed for you."
+  : isAndroid
+    ? "Paste a video or file link above, or type words to search."
+    : "Paste a video, file, torrent or magnet link above, or type words to search.";
+const FILES_ONLY_NOTE = "This edition downloads files that websites offer. It does not download from streaming sites.";
+
+const NO_FILES_NOTE = "That page links to no files. Open the item itself and share its download link.";
+
 const NAV = [
   { id: "downloads", label: "Downloads", Icon: IconDownload },
-  { id: "search", label: "Search", Icon: IconSearch },
+  ...(filesOnly ? [] : [{ id: "search", label: "Search", Icon: IconSearch }]),
   { id: "settings", label: "Settings", Icon: IconSettings },
 ];
 
@@ -69,11 +88,15 @@ export default function App() {
   const [preview, setPreview] = useState(null);
   const [selection, setSelection] = useState({ formatId: null, items: null });
   const [trim, setTrim] = useState(null);
+  // Play edition: null, or { status: loading | file | page | error, files, chosen, error }.
+  const [page, setPage] = useState(null);
   const [pulseKey, setPulseKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
   const [engineError, setEngineError] = useState(null);
   const [engineReport, setEngineReport] = useState("");
+  const [engineBusy, setEngineBusy] = useState(false);
+  const [offer, setOffer] = useState(null);
   const [appVersion, setAppVersion] = useState("");
   const [search, setSearch] = useState({ status: "idle", hits: [], query: "", error: "" });
   const [searchSource, setSearchSource] = useState("youtube");
@@ -85,7 +108,9 @@ export default function App() {
     if (soundRef.current) soundNotifications.playDownloadComplete();
     notify("Download complete", title || output_path || "Your download is ready.");
   }, []);
-  const { jobs, error: jobsError, enqueue, cancel, pause, resume, clearFinished } = useJobs({ onDone });
+  const {
+    jobs, error: jobsError, enqueue, cancel, pause, resume, pauseAll, resumeAll, remove, open, clearFinished,
+  } = useJobs({ onDone });
 
   // Settings: saved, applied to the document, and handed to the engines.
   useEffect(() => {
@@ -100,6 +125,11 @@ export default function App() {
       cookiesBrowser: isAndroid ? null : settings.options.cookies_browser,
     }).catch((error) => console.error("Engine settings were refused:", error));
   }, [settings.connections, settings.speedLimitKbps, settings.options.cookies_browser]);
+
+  useEffect(() => {
+    invoke("set_concurrency", { concurrency: settings.concurrency })
+      .catch((error) => console.error("Downloads at once was refused:", error));
+  }, [settings.concurrency]);
 
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => setAppVersion("dev"));
@@ -154,9 +184,9 @@ export default function App() {
       });
   }, []);
 
-  // Android: links shared while the app is open, and a weekly engine refresh.
+  // Links handed over while the app is open: the share sheet, or a second
+  // launch on desktop. Also the regular yt-dlp refresh.
   useEffect(() => {
-    if (!isAndroid) return undefined;
     let unlisten = null;
     let disposed = false;
     const accept = (shared) => {
@@ -172,7 +202,7 @@ export default function App() {
       })
       .catch((error) => console.error("Could not listen for shared links:", error));
     const last = Number(localStorage.getItem("engineUpdatedAt")) || 0;
-    if (Date.now() - last > ENGINE_UPDATE_INTERVAL_MS) {
+    if (!filesOnly && !import.meta.env.DEV && Date.now() - last > ENGINE_UPDATE_INTERVAL_MS) {
       invoke("update_engine")
         .then(() => localStorage.setItem("engineUpdatedAt", String(Date.now())))
         .catch((error) => console.error("Background yt-dlp update failed:", error));
@@ -195,6 +225,7 @@ export default function App() {
     setTrim(null);
     setSelection({ formatId: null, items: null });
     setPreview(null);
+    setPage(null);
     const value = text.trim();
     if (!value) {
       setKind("search");
@@ -229,11 +260,59 @@ export default function App() {
     };
   }, [text, kind]);
 
+  // The Play edition looks at the link itself: a file downloads, a page has its
+  // files listed.
+  useEffect(() => {
+    const value = text.trim();
+    if (!filesOnly || kind !== "file" || !isHttpUrl(value)) return undefined;
+    let stale = false;
+    const timer = setTimeout(() => {
+      setPage({ status: "loading" });
+      invoke("find_page_files", { url: value })
+        .then(({ is_page, files }) => {
+          if (stale) return;
+          setPage(is_page
+            ? { status: "page", files, chosen: files.length === 1 ? [files[0].url] : [] }
+            : { status: "file" });
+        })
+        .catch((error) => {
+          if (!stale) setPage({ status: "error", error: firstLine(error) });
+        });
+    }, INSPECT_DELAY_MS);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [text, kind]);
+
   useEffect(() => {
     if (!notice || notice.tone === "danger") return undefined;
     const timer = setTimeout(() => setNotice(null), NOTICE_MS);
     return () => clearTimeout(timer);
   }, [notice]);
+
+  // Coming back to the app with a link on the clipboard offers it, once.
+  const textRef = useRef(text);
+  textRef.current = text;
+  const lastOffered = useRef("");
+  useEffect(() => {
+    if (!settings.watchClipboard) {
+      setOffer(null);
+      return undefined;
+    }
+    const look = async () => {
+      try {
+        const link = linkToOffer(await readText(), { current: textRef.current, lastOffered: lastOffered.current });
+        if (!link) return;
+        lastOffered.current = link;
+        setOffer(link);
+      } catch {
+        // An empty clipboard, or one holding a picture, is reported as an error.
+      }
+    };
+    window.addEventListener("focus", look);
+    return () => window.removeEventListener("focus", look);
+  }, [settings.watchClipboard]);
 
   const runSearch = useCallback(async (query, source) => {
     setView("search");
@@ -275,8 +354,73 @@ export default function App() {
     }
   }, [enqueue, settings.outputFolder, settings.concurrency]);
 
+  // Several links at once: each goes in with the current choices.
+  const queueMany = async (links) => {
+    setBusy(true);
+    let added = 0;
+    for (const url of links) {
+      const linkKind = await invoke("classify_link", { text: url }).catch(() => "media");
+      const skip = (linkKind === "torrent" && isAndroid) || (linkKind === "media" && filesOnly);
+      const ok = !skip && await queue({
+        url,
+        linkKind,
+        format: formatChoice(settings.mediaKind, settings.quality, null),
+        trimRange: null,
+        options: { ...settings.options, playlist: false, playlist_items: null },
+      });
+      if (ok) added += 1;
+    }
+    setBusy(false);
+    setView("downloads");
+    if (added === links.length) setNotice({ tone: "success", text: added === 1 ? "Added. It starts as soon as a slot is free." : `Added ${added} downloads.` });
+    else setNotice({ tone: "danger", text: `Added ${added} of ${links.length}. The rest cannot be downloaded here.` });
+  };
+  const queueManyRef = useRef(queueMany);
+  queueManyRef.current = queueMany;
+
+  // Desktop: .torrent files dropped anywhere on the window.
+  useEffect(() => {
+    if (isAndroid) return undefined;
+    let unlisten = null;
+    let disposed = false;
+    getCurrentWebview()
+      .onDragDropEvent(({ payload }) => {
+        if (payload.type !== "drop") return;
+        const torrents = droppedTorrents(payload.paths);
+        if (torrents.length > 0) queueManyRef.current(torrents);
+        else if (payload.paths.length > 0) setNotice({ tone: "warning", text: "Only .torrent files can be dropped here." });
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((error) => console.error("Could not listen for dropped files:", error));
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   const submit = async () => {
     const value = text.trim();
+    if (filesOnly && kind !== "file" && kind !== "torrent") {
+      setNotice({ tone: "warning", text: kind === "media" ? FILES_ONLY_NOTE : "Paste a full link that starts with https://." });
+      return;
+    }
+    if (page?.status === "loading") {
+      setNotice({ tone: "warning", text: "Still looking at that link. Try again in a moment." });
+      return;
+    }
+    if (page?.status === "page") {
+      if (page.chosen.length === 0) {
+        setNotice({ tone: "warning", text: page.files.length ? "Tick at least one file first." : NO_FILES_NOTE });
+        return;
+      }
+      const chosen = page.chosen;
+      setText("");
+      await queueMany(chosen);
+      return;
+    }
     if (kind === "search") {
       runSearch(value, searchSource);
       return;
@@ -353,6 +497,20 @@ export default function App() {
     }
   };
 
+  const updateEngine = async () => {
+    setEngineBusy(true);
+    setEngineReport("Updating yt-dlp…");
+    try {
+      const version = await invoke("update_engine");
+      localStorage.setItem("engineUpdatedAt", String(Date.now()));
+      setEngineReport(`yt-dlp ${version} is ready.`);
+    } catch (error) {
+      setEngineReport(`The update failed: ${firstLine(error)}`);
+    } finally {
+      setEngineBusy(false);
+    }
+  };
+
   // The shell powers on in order: navigation, command bar, core, list.
   const shellRef = useRef(null);
   useLayoutEffect(() => {
@@ -383,9 +541,15 @@ export default function App() {
 
   const activeCount = jobs.filter((j) => !["done", "failed", "cancelled"].includes(j.status)).length;
   const update = useAppUpdate({ enabled: !isAndroid && !import.meta.env.DEV, busy: activeCount > 0 });
-  const mobileUpdate = useMobileUpdate({ enabled: isAndroid && !import.meta.env.DEV, currentVersion: appVersion });
+  const mobileUpdate = useMobileUpdate({ enabled: isAndroid && !filesOnly && !import.meta.env.DEV, currentVersion: appVersion });
 
+  const pageHint = page && {
+    loading: { text: "Looking at that link…" },
+    page: page.files?.length ? { text: "This is a page. Pick its files below." } : { tone: "warning", text: NO_FILES_NOTE },
+    error: { tone: "danger", text: page.error },
+  }[page.status];
   const kindHint = {
+    ...(filesOnly && { media: { tone: "warning", text: FILES_ONLY_NOTE } }),
     file: { text: `Direct file: ${settings.connections} connections at once, resumable.` },
     torrent: isAndroid
       ? { tone: "warning", text: "Torrents and magnet links download in the desktop app." }
@@ -393,13 +557,13 @@ export default function App() {
   };
   const hint = engineError
     ? { tone: "danger", text: `The download engine could not start: ${engineError}` }
-    : notice ?? (text.trim() ? kindHint[kind] ?? null : null);
+    : notice ?? (text.trim() ? pageHint ?? kindHint[kind] ?? null : null);
 
   const folderLabel = settings.outputFolder
     ? settings.outputFolder.split(/[\\/]/).filter(Boolean).slice(-2).join("/")
     : "";
   const shownKind = text.trim() ? kind : "search";
-  const studioOpen = shownKind === "media" && isHttpUrl(text);
+  const studioOpen = !filesOnly && shownKind === "media" && isHttpUrl(text);
 
   return (
     <div className="app" ref={shellRef}>
@@ -452,6 +616,14 @@ export default function App() {
           </div>
         )}
 
+        {offer && !text.trim() && (
+          <div role="status" className="banner">
+            <span className="truncate" title={offer}>Copied link: {offer}</span>
+            <button type="button" className="btn btn-sm btn-secondary" onClick={() => { setText(offer); setOffer(null); }}>Use it</button>
+            <button type="button" className="btn btn-sm btn-quiet" onClick={() => setOffer(null)}>Dismiss</button>
+          </div>
+        )}
+
         <CommandBar
           value={text}
           kind={shownKind}
@@ -459,10 +631,21 @@ export default function App() {
           hint={hint}
           folderLabel={folderLabel}
           canPickFolder={!isAndroid}
+          placeholder={PLACEHOLDER}
+          canSearch={!filesOnly}
           onChange={setText}
+          onPasteMany={queueMany}
           onSubmit={submit}
           onPickFolder={pickFolder}
         />
+
+        {page?.status === "page" && page.files.length > 0 && (
+          <PageFiles
+            files={page.files}
+            chosen={page.chosen}
+            onChosen={(chosen) => setPage((p) => p && { ...p, chosen })}
+          />
+        )}
 
         {studioOpen && (
           <Studio
@@ -497,6 +680,13 @@ export default function App() {
             <TaskList
               jobs={jobs}
               loadError={jobsError}
+              canReveal={!isAndroid}
+              emptyHint={EMPTY_HINT}
+              onPauseAll={() => pauseAll().catch((e) => setNotice({ tone: "danger", text: firstLine(e) }))}
+              onResumeAll={() => resumeAll().catch((e) => setNotice({ tone: "danger", text: firstLine(e) }))}
+              onRemove={report(remove)}
+              onOpen={report(open)}
+              onError={(message) => setNotice({ tone: "danger", text: message })}
               onPause={report(pause)}
               onResume={report(resume)}
               onCancel={report(cancel)}
@@ -523,7 +713,10 @@ export default function App() {
               isAndroid={isAndroid}
               appVersion={appVersion}
               onCheckEngine={checkEngine}
+              onUpdateEngine={updateEngine}
+              engineBusy={engineBusy}
               engineReport={engineReport}
+              onOpenLink={(url) => openUrl(url).catch((e) => setNotice({ tone: "danger", text: `The page could not be opened: ${firstLine(e)}` }))}
             />
           )}
         </div>

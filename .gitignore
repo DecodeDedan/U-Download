@@ -89,6 +89,8 @@ scripts/*
 !scripts/updater-manifest.mjs
 !scripts/updater-manifest.test.js
 !scripts/install-macos.sh
+!scripts/make-play-key.sh
+!scripts/build-play.sh
 *.ps1
 
 

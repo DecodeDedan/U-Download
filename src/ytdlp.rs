@@ -25,7 +25,12 @@ pub struct DownloadSpec {
     pub url: String,
     pub format: FormatChoice,
     pub trim: Option<TrimRange>,
+    /// The person's folder. Finished files are moved here.
+    pub output_folder: String,
+    /// File name template, relative to `output_folder`.
     pub output_template: String,
+    /// This job's own folder for unfinished files.
+    pub temp_dir: String,
     pub options: MediaOptions,
 }
 
@@ -51,6 +56,30 @@ pub struct MediaOptions {
     pub cookies_browser: Option<String>,
     /// Audio-only container: mp3, m4a, opus, flac or wav.
     pub audio_format: String,
+    pub file_naming: FileNaming,
+}
+
+/// How a finished video is named. A fixed list rather than a free template,
+/// which could write outside the chosen folder.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileNaming {
+    #[default]
+    Title,
+    ChannelTitle,
+    DateTitle,
+    TitleId,
+}
+
+impl FileNaming {
+    fn template(self) -> &'static str {
+        match self {
+            FileNaming::Title => "%(title).150B",
+            FileNaming::ChannelTitle => "%(uploader,channel|Unknown).60B - %(title).120B",
+            FileNaming::DateTitle => "%(upload_date>%Y-%m-%d|undated)s %(title).150B",
+            FileNaming::TitleId => "%(title).150B [%(id)s]",
+        }
+    }
 }
 
 impl Default for MediaOptions {
@@ -66,6 +95,7 @@ impl Default for MediaOptions {
             no_watermark: true,
             cookies_browser: None,
             audio_format: "mp3".to_string(),
+            file_naming: FileNaming::default(),
         }
     }
 }
@@ -102,14 +132,14 @@ impl MediaOptions {
     }
 }
 
-/// Where yt-dlp writes a job's file: playlists get a folder of their own with
-/// numbered items, single videos land straight in the folder.
-pub fn output_template(folder: &str, options: &MediaOptions) -> String {
-    let folder = folder.trim_end_matches(['/', '\\']);
+/// What yt-dlp calls a job's file inside the chosen folder: playlists get a
+/// folder of their own with numbered items, single videos land straight in it.
+pub fn output_template(options: &MediaOptions) -> String {
+    let name = options.file_naming.template();
     if options.playlist {
-        format!("{folder}/%(playlist_title,playlist_id|Playlist)s/%(playlist_index|0)03d - %(title).150B.%(ext)s")
+        format!("%(playlist_title,playlist_id|Playlist)s/%(playlist_index|0)03d - {name}.%(ext)s")
     } else {
-        format!("{folder}/%(title).180B.%(ext)s")
+        format!("{name}.%(ext)s")
     }
 }
 
@@ -200,24 +230,15 @@ pub enum Toolchain {
 }
 
 impl Toolchain {
-    /// The toolchain for one job: on Android its scratch files go in a
-    /// directory of their own, so they can be deleted however the job ends.
-    pub fn for_job(&self, job_id: &str) -> Toolchain {
+    /// Where one job's unfinished files live, so a cancel can delete them all.
+    /// On desktop that is a hidden folder beside the finished files, which
+    /// makes the last step a rename instead of a copy between disks.
+    pub fn scratch_dir(&self, job_id: &str, output_folder: &str) -> String {
         match self {
-            Toolchain::Desktop { .. } => self.clone(),
-            Toolchain::Android { ca_bundle, temp_dir } => Toolchain::Android {
-                ca_bundle: ca_bundle.clone(),
-                temp_dir: format!("{}/{job_id}", temp_dir.trim_end_matches('/')),
-            },
-        }
-    }
-
-    /// Where this job's intermediate files live, when they live apart from
-    /// the output folder.
-    pub fn job_temp_dir(&self) -> Option<&str> {
-        match self {
-            Toolchain::Desktop { .. } => None,
-            Toolchain::Android { temp_dir, .. } => Some(temp_dir),
+            Toolchain::Desktop { .. } => {
+                format!("{}/.u-download-{job_id}", output_folder.trim_end_matches(['/', '\\']))
+            }
+            Toolchain::Android { temp_dir, .. } => format!("{}/{job_id}", temp_dir.trim_end_matches('/')),
         }
     }
 }
@@ -335,25 +356,15 @@ pub fn build_download_args(spec: &DownloadSpec, toolchain: &Toolchain) -> Vec<St
         args.push("--force-keyframes-at-cuts".into());
     }
 
-    match toolchain {
-        Toolchain::Desktop { .. } => {
-            args.push("-o".into());
-            args.push(spec.output_template.clone());
-        }
-        Toolchain::Android { temp_dir, .. } => {
-            // An absolute `-o` makes yt-dlp ignore `-P temp:`, so the folder
-            // goes in `home:` and the template is relative to it.
-            let template = std::path::Path::new(&spec.output_template);
-            let folder = template.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let name = template.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            args.push("-P".into());
-            args.push(format!("home:{folder}"));
-            args.push("-P".into());
-            args.push(format!("temp:{temp_dir}"));
-            args.push("-o".into());
-            args.push(name);
-        }
-    }
+    // An absolute `-o` makes yt-dlp ignore `-P temp:`, and `-P` does not expand
+    // `%(...)s`, so the plain folder goes in `home:` and everything templated
+    // stays in `-o`.
+    args.push("-P".into());
+    args.push(format!("home:{}", spec.output_folder));
+    args.push("-P".into());
+    args.push(format!("temp:{}", spec.temp_dir));
+    args.push("-o".into());
+    args.push(spec.output_template.clone());
     args.push(spec.url.clone());
 
     args
@@ -730,7 +741,9 @@ mod tests {
             url: "https://example.com/v".to_string(),
             format: FormatChoice::Quick { kind: MediaKind::Mp4, height: Some(720) },
             trim,
-            output_template: "/out/%(title)s.%(ext)s".to_string(),
+            output_folder: "/out".to_string(),
+            output_template: "%(title)s.%(ext)s".to_string(),
+            temp_dir: "/out/.u-download-job".to_string(),
             options: MediaOptions::default(),
         }
     }
@@ -799,7 +812,7 @@ mod tests {
         let args = build_download_args(&spec_with_trim(None), &android());
         let joined = joined(&args);
         assert!(joined.contains("-P home:/out"), "{joined}");
-        assert!(joined.contains("-P temp:/data/app/cache/downloads"), "{joined}");
+        assert!(joined.contains("-P temp:/out/.u-download-job"), "{joined}");
         let o = index_of(&args, "-o");
         assert_eq!(args[o + 1], "%(title)s.%(ext)s");
     }
@@ -807,16 +820,31 @@ mod tests {
     // A cancelled job leaves a .part behind; a directory per job is what lets
     // it be deleted without touching another job's work in progress.
     #[test]
-    fn each_android_job_gets_its_own_temp_dir() {
-        let toolchain = android().for_job("job-1");
-        assert_eq!(toolchain.job_temp_dir(), Some("/data/app/cache/downloads/job-1"));
-        let args = build_download_args(&spec_with_trim(None), &toolchain);
-        assert!(joined(&args).contains("-P temp:/data/app/cache/downloads/job-1"));
+    fn each_job_gets_its_own_temp_dir() {
+        assert_eq!(android().scratch_dir("job-1", "/out"), "/data/app/cache/downloads/job-1");
+        assert_eq!(desktop(None).scratch_dir("job-1", "/out/"), "/out/.u-download-job-1");
+    }
+
+    // yt-dlp does not expand `%(...)s` inside `-P`, so a playlist's folder
+    // name there became a real folder called "%(playlist_title...)s".
+    #[test]
+    fn nothing_templated_ever_goes_into_the_home_path() {
+        let mut spec = spec_with_trim(None);
+        spec.options.playlist = true;
+        spec.output_template = output_template(&spec.options);
+        for toolchain in [android(), desktop(None)] {
+            let args = build_download_args(&spec, &toolchain);
+            assert_eq!(args[index_of(&args, "-P") + 1], "home:/out");
+            assert!(args[index_of(&args, "-o") + 1].starts_with("%(playlist_title"));
+        }
     }
 
     #[test]
-    fn desktop_jobs_have_no_temp_dir() {
-        assert_eq!(desktop(None).for_job("job-1").job_temp_dir(), None);
+    fn file_names_follow_the_chosen_style() {
+        let named = |file_naming| output_template(&MediaOptions { file_naming, ..Default::default() });
+        assert_eq!(named(FileNaming::Title), "%(title).150B.%(ext)s");
+        assert_eq!(named(FileNaming::TitleId), "%(title).150B [%(id)s].%(ext)s");
+        assert!(named(FileNaming::ChannelTitle).starts_with("%(uploader,channel|Unknown)"));
     }
 
     // "Best" on YouTube is AV1 + Opus, which many Android players open with
@@ -952,7 +980,7 @@ mod tests {
         assert!(args.contains(&"--yes-playlist".to_string()));
         assert_eq!(args[index_of(&args, "-I") + 1], "1-3,7");
         assert!(!args.contains(&"--no-playlist".to_string()));
-        assert!(output_template("/out/", &spec.options).starts_with("/out/%(playlist_title"));
+        assert!(output_template(&spec.options).starts_with("%(playlist_title"));
     }
 
     #[test]

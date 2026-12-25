@@ -43,7 +43,6 @@ pub struct RunnerContext {
     #[cfg(not(target_os = "android"))]
     pub ca_bundle: Option<String>,
     /// The native engine's connection count and the shared speed limit.
-    #[cfg(not(target_os = "android"))]
     pub accel: AccelContext,
     /// How ffmpeg, the JS runtime and aria2c are named to yt-dlp here.
     pub toolchain: Toolchain,
@@ -52,14 +51,12 @@ pub struct RunnerContext {
     pub rate_limit: u64,
 }
 
-#[cfg(not(target_os = "android"))]
 #[derive(Clone)]
 pub struct AccelContext {
     pub settings: crate::accel::Settings,
     pub limiter: std::sync::Arc<crate::accel::Limiter>,
 }
 
-#[cfg(not(target_os = "android"))]
 impl std::fmt::Debug for AccelContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccelContext")
@@ -117,6 +114,11 @@ fn destination_from_line(line: &str) -> Option<String> {
     if let Some(rest) = line.strip_prefix("[MoveFiles] Moving file ") {
         let target = rest.rsplit_once("\" to \"")?.1.trim_end().trim_end_matches('"');
         return (!target.is_empty()).then(|| target.to_string());
+    }
+    if let Some(rest) = line.strip_prefix("[download] ") {
+        if let Some(path) = rest.strip_suffix(" has already been downloaded") {
+            return Some(path.to_string());
+        }
     }
     for prefix in [
         "[download] Destination: ",
@@ -275,15 +277,10 @@ pub fn run_job<R: Runtime>(window: Window<R>, jobs: SharedJobs, id: JobId, ctx: 
 
     let finished = match job.kind {
         LinkKind::Media | LinkKind::Search => run_media(&window, &jobs, &id, &ctx, &job),
-        #[cfg(not(target_os = "android"))]
         LinkKind::File => run_file(&window, &jobs, &id, &ctx, &job),
-        // youtubedl-android's generic extractor fetches a direct link through
-        // its bundled aria2c, with the same 16 connections.
-        #[cfg(target_os = "android")]
-        LinkKind::File => run_media(&window, &jobs, &id, &ctx, &job),
         #[cfg(not(target_os = "android"))]
         LinkKind::Torrent => {
-            let args = crate::torrent::build_args(&job.url, &job.output_folder, ctx.ca_bundle.as_deref());
+            let args = crate::torrent::build_args(&job.url, &job.output_folder, ctx.ca_bundle.as_deref(), ctx.rate_limit);
             execute(&window, &jobs, &id, &ctx, &ctx.aria2c, &args, None)
         }
         #[cfg(target_os = "android")]
@@ -309,15 +306,16 @@ fn run_media<R: Runtime>(
         url: job.url.clone(),
         format: job.format.clone(),
         trim: job.trim,
-        output_template: output_template(&job.output_folder, &job.options),
+        output_folder: job.output_folder.clone(),
+        output_template: output_template(&job.options),
+        temp_dir: ctx.toolchain.scratch_dir(id, &job.output_folder),
         options: job.options.clone(),
     };
 
     // Trimming lives entirely in these arguments (`--download-sections` plus
     // `--force-keyframes-at-cuts`). There is deliberately no FFmpeg post-pass:
     // the `-c copy` cut it used to perform could only land on a keyframe.
-    let toolchain = ctx.toolchain.for_job(id);
-    let mut args = build_download_args(&spec, &toolchain);
+    let mut args = build_download_args(&spec, &ctx.toolchain);
     if ctx.rate_limit > 0 {
         // Before the URL, which is always last.
         let at = args.len().saturating_sub(1);
@@ -336,20 +334,38 @@ fn run_media<R: Runtime>(
     let finished = execute(window, jobs, id, ctx, &ctx.yt_dlp, &args, section_seconds);
     #[cfg(target_os = "android")]
     let finished = execute(window, jobs, id, ctx, Path::new("yt-dlp"), &args, section_seconds);
-    // Whatever happened, nothing in the job's scratch directory is still
-    // needed: the finished file has already been moved out of it.
-    if let Some(dir) = toolchain.job_temp_dir() {
-        if let Err(e) = std::fs::remove_dir_all(dir) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("Could not clear temp files for job {id}: {e}");
-            }
-        }
+    // A paused job, or one that quitting paused, resumes from these files.
+    // Otherwise the finished file has already been moved out of them.
+    let paused = { jobs.lock().unwrap().get(id).is_some_and(|j| matches!(j.status, JobStatus::Paused | JobStatus::Queued)) };
+    if !paused {
+        clear_scratch(&spec.temp_dir);
     }
     finished
 }
 
+fn clear_scratch(dir: &str) {
+    if let Err(e) = std::fs::remove_dir_all(dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("Could not clear temp files in {dir}: {e}");
+        }
+    }
+}
+
+/// Deletes the partial files of a job cancelled while no run was working on it;
+/// a running one cleans up after itself as it stops.
+pub fn discard_partials(ctx: &RunnerContext, job: &Job) {
+    match job.kind {
+        LinkKind::Media | LinkKind::Search => clear_scratch(&ctx.toolchain.scratch_dir(&job.id, &job.output_folder)),
+        LinkKind::File => {
+            crate::accel::discard_partial(Path::new(&job.output_folder), &job.title, &job.url)
+        }
+        // aria2 names torrent files itself and may be sharing their folder
+        // with finished ones, so they are left for the person to delete.
+        LinkKind::Torrent => {}
+    }
+}
+
 /// A direct file link through the native segmented engine.
-#[cfg(not(target_os = "android"))]
 fn run_file<R: Runtime>(
     window: &Window<R>,
     jobs: &SharedJobs,
@@ -376,6 +392,14 @@ fn run_file<R: Runtime>(
         return None;
     }
     emit_job(window, jobs, id);
+
+    // Keeps Android from killing the app mid-download once it is in the
+    // background; released when this goes out of scope.
+    #[cfg(target_os = "android")]
+    let _awake = {
+        use tauri::Manager;
+        window.state::<tauri_plugin_udl_engine::Engine<R>>().inner().keep_awake()
+    };
 
     let file_name = Mutex::new(String::new());
     let folder = PathBuf::from(&job.output_folder);
@@ -423,13 +447,21 @@ fn run_file<R: Runtime>(
         if status == Some(JobStatus::Cancelled) {
             let name = file_name.lock().map(|n| n.clone()).unwrap_or_default();
             if !name.is_empty() {
-                accel::discard_partial(&folder, &name);
+                accel::discard_partial(&folder, &name, &job.url);
             }
         }
         return None;
     }
     Some(match outcome {
-        Ok(Outcome::Done(path)) => Ok(Some(path.to_string_lossy().into_owned())),
+        Ok(Outcome::Done(path)) => {
+            let path = path.to_string_lossy().into_owned();
+            #[cfg(target_os = "android")]
+            {
+                use tauri::Manager;
+                window.state::<tauri_plugin_udl_engine::Engine<R>>().scan_media(&path);
+            }
+            Ok(Some(path))
+        }
         Ok(Outcome::Cancelled) => Err("The download was stopped before it finished".to_string()),
         Err(e) => Err(e),
     })
@@ -487,6 +519,7 @@ fn execute<R: Runtime>(
 ) -> Finished {
     let tool = program.file_stem().and_then(|s| s.to_str()).unwrap_or("downloader").to_string();
     let mut cmd = Command::new(program);
+    proc::hide_console(&mut cmd);
     binary_manager::augment_path_env(&mut cmd, &ctx.binaries_dir);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     // So that cancelling reaches the process actually doing the download —
@@ -697,6 +730,11 @@ fn execute<R: Runtime>(
     use tauri::Manager;
     use tauri_plugin_udl_engine::{Engine, Outcome};
 
+    // A pause that landed before the last run reached the engine left its
+    // cancel there. Forgotten before the promotion: a cancel after this point
+    // either makes the promotion fail or reaches the engine again.
+    window.state::<Engine<R>>().forget_cancel(id);
+
     // Lock scope: one conditional status write. Refused when a cancel or
     // pause landed between the claim and here; that caller has reported.
     let promoted = { queue::promote_to_downloading(&mut jobs.lock().unwrap(), id) };
@@ -747,7 +785,9 @@ pub fn pump<R: Runtime>(window: Window<R>, jobs: SharedJobs, ctx: RunnerContext)
         emit_job(&window, &jobs, &id);
         let (window, jobs, ctx) = (window.clone(), jobs.clone(), ctx.clone());
         std::thread::spawn(move || {
-            run_job(window.clone(), jobs.clone(), id, ctx.clone());
+            run_job(window.clone(), jobs.clone(), id.clone(), ctx.clone());
+            // Lock scope: one flag. A resume pressed meanwhile can start now.
+            { jobs.lock().unwrap().set_running(&id, false) };
             // A finished job frees a slot; start whatever is next.
             pump(window, jobs, ctx);
         });

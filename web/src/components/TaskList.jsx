@@ -7,6 +7,7 @@ import {
   IconClose,
   IconFile,
   IconFolder,
+  IconOpen,
   IconMagnet,
   IconPause,
   IconPlay,
@@ -63,7 +64,7 @@ function PieceMap({ pieces }) {
   );
 }
 
-function TaskRow({ job, onPause, onResume, onCancel, onRetry }) {
+function TaskRow({ job, canReveal, onPause, onResume, onCancel, onRetry, onRemove, onOpen, onError }) {
   const p = job.progress || {};
   const kind = KIND[job.kind] || KIND.media;
   const status = STATUS_WORDS[job.status] || job.status;
@@ -74,7 +75,7 @@ function TaskRow({ job, onPause, onResume, onCancel, onRetry }) {
   const size = p.total_bytes > 0 ? formatBytes(p.total_bytes) : null;
   const title = job.title || job.url;
   const hasPieces = Array.isArray(p.pieces) && p.pieces.length > 0;
-  const keepsBytes = job.kind === "file";
+  const keepsBytes = !job.trim;
   const rowRef = useRef(null);
   const flashRef = useRef(null);
   const previous = useRef(job.status);
@@ -92,7 +93,7 @@ function TaskRow({ job, onPause, onResume, onCancel, onRetry }) {
     try {
       await revealItemInDir(job.output_path);
     } catch (error) {
-      console.error("Could not show the file:", error);
+      onError(`The file could not be shown: ${error}`);
     }
   };
 
@@ -140,8 +141,8 @@ function TaskRow({ job, onPause, onResume, onCancel, onRetry }) {
             type="button"
             className="icon-btn"
             onClick={() => onPause(job.id)}
-            aria-label={keepsBytes ? "Pause" : "Pause (video restarts when resumed)"}
-            title={keepsBytes ? "Pause" : "Pause — videos restart when resumed"}
+            aria-label={keepsBytes ? "Pause" : "Pause (a clip restarts when resumed)"}
+            title={keepsBytes ? "Pause" : "Pause. A clip restarts when resumed."}
           >
             <IconPause size={18} />
           </button>
@@ -157,6 +158,11 @@ function TaskRow({ job, onPause, onResume, onCancel, onRetry }) {
           </button>
         )}
         {job.status === "done" && job.output_path && (
+          <button type="button" className="icon-btn" onClick={() => onOpen(job.id)} aria-label="Open" title="Open">
+            <IconOpen size={18} />
+          </button>
+        )}
+        {canReveal && job.status === "done" && job.output_path && (
           <button type="button" className="icon-btn" onClick={reveal} aria-label="Show in folder" title="Show in folder">
             <IconFolder size={18} />
           </button>
@@ -166,17 +172,27 @@ function TaskRow({ job, onPause, onResume, onCancel, onRetry }) {
             <IconClose size={18} />
           </button>
         )}
+        {["done", "failed", "cancelled"].includes(job.status) && (
+          <button type="button" className="icon-btn" onClick={() => onRemove(job.id)} aria-label="Remove from list" title="Remove from list">
+            <IconClose size={18} />
+          </button>
+        )}
       </div>
     </li>
   );
 }
 
-export default function TaskList({ jobs, onPause, onResume, onCancel, onRetry, onClearFinished, loadError }) {
+export default function TaskList({
+  jobs, canReveal, emptyHint, onPause, onResume, onPauseAll, onResumeAll, onCancel, onRetry, onRemove, onOpen, onError,
+  onClearFinished, loadError,
+}) {
   const [filter, setFilter] = useState("active");
   const counts = Object.fromEntries(FILTERS.map((f) => [f.id, jobs.filter(f.match).length]));
   const current = FILTERS.find((f) => f.id === filter) || FILTERS[0];
   const shown = jobs.filter(current.match).slice().reverse();
   const finished = counts.done + counts.stopped;
+  const paused = jobs.filter((j) => j.status === "paused").length;
+  const going = counts.active - paused;
 
   return (
     <section className="tasks" aria-labelledby="tasks-heading">
@@ -198,11 +214,17 @@ export default function TaskList({ jobs, onPause, onResume, onCancel, onRetry, o
             </button>
           ))}
         </div>
-        {finished > 0 && (
-          <button type="button" className="btn btn-sm btn-quiet" onClick={onClearFinished}>
-            Clear finished
-          </button>
-        )}
+        <div className="tasks__bulk">
+          {going > 0 && (
+            <button type="button" className="btn btn-sm btn-quiet" onClick={onPauseAll}>Pause all</button>
+          )}
+          {paused > 0 && (
+            <button type="button" className="btn btn-sm btn-quiet" onClick={onResumeAll}>Resume all</button>
+          )}
+          {finished > 0 && (
+            <button type="button" className="btn btn-sm btn-quiet" onClick={onClearFinished}>Clear finished</button>
+          )}
+        </div>
       </header>
       {loadError && (
         <p className="notice notice--danger" role="alert">
@@ -216,7 +238,7 @@ export default function TaskList({ jobs, onPause, onResume, onCancel, onRetry, o
           </p>
           <p className="empty__hint">
             {filter === "active"
-              ? "Paste a video, file, torrent or magnet link above, or type words to search."
+              ? emptyHint
               : "Downloads move here as they end."}
           </p>
         </div>
@@ -226,6 +248,10 @@ export default function TaskList({ jobs, onPause, onResume, onCancel, onRetry, o
             <TaskRow
               key={job.id}
               job={job}
+              canReveal={canReveal}
+              onRemove={onRemove}
+              onOpen={onOpen}
+              onError={onError}
               onPause={onPause}
               onResume={onResume}
               onCancel={onCancel}

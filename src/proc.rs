@@ -38,9 +38,21 @@ pub fn spawn_in_own_process_group(cmd: &mut Command) {
     std::os::unix::process::CommandExt::process_group(cmd, 0);
 }
 
-/// No-op on non-Unix targets; see [`kill_tree`] for what that costs.
+/// No-op on Windows, where [`kill_tree`] walks the process tree instead.
 #[cfg(not(unix))]
 pub fn spawn_in_own_process_group(_cmd: &mut Command) {}
+
+/// Stops Windows from flashing a console window for each command-line tool.
+#[cfg_attr(target_os = "android", allow(dead_code))] // Desktop child processes only.
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 /// Kills the child and every descendant it spawned.
 ///
@@ -67,15 +79,18 @@ pub fn kill_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Falls back to killing the direct child only.
-///
-/// Windows would need a Job Object to do this properly — assigning the child
-/// to a job created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` — which needs a
-/// windows-sys dependency and a handle stored alongside every `Child`. Left
-/// undone rather than half-done: the grandchild-survives-cancel bug remains on
-/// Windows and is called out here so it is not mistaken for fixed.
+/// Windows has no process groups to signal; `taskkill /T` ends the child and
+/// everything it started. It must run before the direct kill, while the tree
+/// can still be walked from its root.
 #[cfg(not(unix))]
 pub fn kill_tree(child: &mut std::process::Child) {
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/T", "/F", "/PID", &child.id().to_string()]);
+    match hide_console(&mut cmd).output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => eprintln!("taskkill: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        Err(e) => eprintln!("taskkill could not start: {e}"),
+    }
     let _ = child.kill();
 }
 
@@ -141,5 +156,37 @@ mod tests {
 
         kill_tree(&mut child);
         let _ = child.wait();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// `cmd` is the child and `ping` its child, the way yt-dlp starts aria2c.
+    /// The pipe closes only once both are gone.
+    #[test]
+    fn cancelling_ends_the_programs_the_child_started() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 40 127.0.0.1"]).stdout(Stdio::piped());
+        let mut child = hide_console(&mut cmd).spawn().expect("cmd starts");
+        let mut stdout = child.stdout.take().expect("piped");
+        // The first bytes come from ping, so by now it is running.
+        stdout.read_exact(&mut [0u8; 8]).expect("ping prints");
+
+        kill_tree(&mut child);
+        let _ = child.wait();
+
+        let (done, closed) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            let _ = stdout.read_to_end(&mut rest);
+            let _ = done.send(());
+        });
+        assert!(closed.recv_timeout(Duration::from_secs(10)).is_ok(), "ping outlived the cancel");
     }
 }

@@ -8,7 +8,7 @@
 /// downloader, and seeding indefinitely from a laptop or phone was never asked
 /// for. DHT, peer exchange and local peer discovery stay on, which is what
 /// makes magnets with no tracker resolve at all.
-pub fn build_args(uri: &str, folder: &str, ca_bundle: Option<&str>) -> Vec<String> {
+pub fn build_args(uri: &str, folder: &str, ca_bundle: Option<&str>, rate_limit: u64) -> Vec<String> {
     let mut args: Vec<String> = [
         "--seed-time=0",
         "--bt-save-metadata=false",
@@ -23,6 +23,8 @@ pub fn build_args(uri: &str, folder: &str, ca_bundle: Option<&str>) -> Vec<Strin
         "--file-allocation=none",
         "--continue=true",
         "--auto-file-renaming=true",
+        // A pause kills aria2, so the resume file must never be far behind.
+        "--auto-save-interval=5",
         "--summary-interval=1",
         "--show-console-readout=true",
         "--console-log-level=warn",
@@ -34,6 +36,9 @@ pub fn build_args(uri: &str, folder: &str, ca_bundle: Option<&str>) -> Vec<Strin
     .map(|s| s.to_string())
     .collect();
     args.push(format!("--dir={folder}"));
+    if rate_limit > 0 {
+        args.push(format!("--max-overall-download-limit={rate_limit}"));
+    }
     if let Some(ca) = ca_bundle {
         args.push(format!("--ca-certificate={ca}"));
     }
@@ -62,17 +67,18 @@ mod tests {
 
     #[test]
     fn stops_seeding_and_saves_into_the_folder() {
-        let args = build_args("magnet:?xt=urn:btih:abc", "/out", Some("/ca.pem"));
+        let args = build_args("magnet:?xt=urn:btih:abc", "/out", Some("/ca.pem"), 2048);
         assert!(args.contains(&"--seed-time=0".to_string()));
         assert!(args.contains(&"--dir=/out".to_string()));
         assert!(args.contains(&"--ca-certificate=/ca.pem".to_string()));
+        assert!(args.contains(&"--max-overall-download-limit=2048".to_string()));
         assert_eq!(args[args.len() - 2], "--");
         assert_eq!(args.last().unwrap(), "magnet:?xt=urn:btih:abc");
     }
 
     #[test]
     fn a_link_that_looks_like_an_option_stays_a_link() {
-        let args = build_args("--on-download-complete=/bin/sh", "/out", None);
+        let args = build_args("--on-download-complete=/bin/sh", "/out", None, 0);
         let dash = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[dash + 1], "--on-download-complete=/bin/sh");
     }

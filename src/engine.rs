@@ -34,6 +34,9 @@ pub fn capture<R: Runtime>(
     args: &[String],
     needs_ffmpeg: bool,
 ) -> Result<String, String> {
+    if crate::router::FILES_ONLY {
+        return Err(crate::router::FILES_ONLY_REFUSAL.into());
+    }
     #[cfg(target_os = "android")]
     {
         use tauri_plugin_udl_engine::Outcome;
@@ -50,8 +53,9 @@ pub fn capture<R: Runtime>(
     #[cfg(not(target_os = "android"))]
     {
         use crate::binary_manager;
-        let paths = binary_manager::resolve_paths(app)?;
+        let mut paths = binary_manager::resolve_paths(app)?;
         binary_manager::ensure_executable(&paths)?;
+        paths.yt_dlp = crate::engine_update::preferred(app, paths.yt_dlp);
 
         let mut full: Vec<String> = Vec::new();
         binary_manager::push_js_runtime_args(
@@ -75,6 +79,7 @@ pub fn capture<R: Runtime>(
         full.extend_from_slice(args);
 
         let mut cmd = std::process::Command::new(&paths.yt_dlp);
+        crate::proc::hide_console(&mut cmd);
         // Puts the bundled tools on PATH and, crucially, SSL_CERT_FILE in the
         // environment: the bundled ffmpeg cannot verify a single HTTPS
         // certificate without it.

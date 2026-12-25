@@ -1,6 +1,6 @@
 [package]
 name = "u-download"
-version = "4.0.0"
+version = "4.1.0"
 description = "Video, file and torrent downloader for desktop and Android"
 authors = ["Dedan Okware<softengde@gmail.com>"]
 edition = "2021"
@@ -34,6 +34,10 @@ regex = "1"
 tauri-plugin-notification = { version = "2", default-features = false }
 url = "2.4"
 percent-encoding = "2"
+# Reading a copied link: the webview's own clipboard needs a prompt each time.
+tauri-plugin-clipboard-manager = "2"
+# The native segmented engine for direct file links (accel).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 uuid = { version = "1.25.0", features = ["v4"] }
 
 # Used only to signal a whole process group on cancel. yt-dlp is not the
@@ -54,9 +58,8 @@ tauri-plugin-udl-engine = { path = "crates/tauri-plugin-udl-engine" }
 tauri-plugin-updater = "2"
 # Relaunches the app once an update is installed.
 tauri-plugin-process = "2"
-# The native segmented engine for direct file links (accel). Same client and
-# TLS stack the updater already pulls in, so this adds no new crates there.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+# One running app per person; a second launch hands over its link.
+tauri-plugin-single-instance = "2"
 
 # `--screenshot`: WKWebView renders its own picture, no Screen Recording
 # permission needed. See src/snapshot.rs.
@@ -73,3 +76,5 @@ objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfigura
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# The Google Play edition: direct file links only, no yt-dlp. See src/router.rs.
+play = []

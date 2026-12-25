@@ -125,7 +125,12 @@ export function useJobs({ onDone } = {}) {
   const pause = useCallback((jobId) => invoke('pause_job', { jobId }), []);
   const resume = useCallback((jobId) => invoke('resume_job', { jobId }), []);
 
+  const pauseAll = useCallback(() => invoke('pause_all'), []);
+  const resumeAll = useCallback(() => invoke('resume_all'), []);
+  const remove = useCallback((jobId) => invoke('remove_job', { jobId }), []);
+  const open = useCallback((jobId) => invoke('open_job', { jobId }), []);
+
   const jobs = Object.values(jobsById).sort((a, b) => a.created_at - b.created_at);
 
-  return { jobs, error, enqueue, cancel, pause, resume, clearFinished };
+  return { jobs, error, enqueue, cancel, pause, resume, pauseAll, resumeAll, remove, open, clearFinished };
 }

@@ -41,15 +41,33 @@ val keyProperties = Properties().apply {
 fun signingValue(key: String, env: String): String? =
     keyProperties.getProperty(key) ?: System.getenv(env)
 
+// Two apps from one project: the full one from GitHub, and the Google Play
+// edition (direct file links only). Separate ids, because Play signs with its
+// own key and Android refuses to update one with the other.
+val playEdition = System.getenv("UDL_EDITION") == "play"
+
+// Google Play takes one bundle per processor type in a release, each with its
+// own code, and gives a phone the highest one it can run. 64-bit phones can run
+// both, so arm64 must be the higher.
+val playVersionCode: Int = run {
+    val slot = when (val abi = System.getenv("UDL_PLAY_ABI")) {
+        "armv7" -> 1
+        "aarch64" -> 2
+        null -> 9 // One bundle for every type.
+        else -> error("UDL_PLAY_ABI must be armv7 or aarch64, got $abi")
+    }
+    androidVersionCode * 10 + slot
+}
+
 android {
     compileSdk = 36
     namespace = "com.udownload.application"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "com.udownload.application"
+        applicationId = if (playEdition) "com.udownload.files" else "com.udownload.application"
         minSdk = 24
         targetSdk = 36
-        versionCode = androidVersionCode
+        versionCode = if (playEdition) playVersionCode else androidVersionCode
         versionName = androidAppVersion
     }
     signingConfigs {

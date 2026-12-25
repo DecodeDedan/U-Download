@@ -35,10 +35,14 @@ const FILE_EXTENSIONS: &[&str] = &[
     "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "iso", "img", "dmg",
     "pkg", "exe", "msi", "deb", "rpm", "appimage", "apk", "aab", "ipa", "jar", "bin",
     "pdf", "epub", "mobi", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json",
-    "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "mp3", "m4a", "flac", "wav", "ogg",
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "ogv", "mpg", "mpeg", "ts", "mp3", "m4a", "flac", "wav", "ogg",
     "opus", "aac", "jpg", "jpeg", "png", "gif", "webp", "svg", "psd", "ttf", "otf",
     "gguf", "safetensors", "onnx", "pt", "ckpt", "parquet",
 ];
+
+pub fn is_file_extension(ext: &str) -> bool {
+    FILE_EXTENSIONS.contains(&ext)
+}
 
 fn host_matches(host: &str, wanted: &str) -> bool {
     host == wanted || host.ends_with(&format!(".{wanted}"))
@@ -55,12 +59,46 @@ fn extension(path: &str) -> Option<String> {
     (!ext.is_empty() && ext.len() <= 12).then(|| ext.to_ascii_lowercase())
 }
 
+/// The Google Play edition fetches direct file links only: Play does not allow
+/// apps that download from streaming sites. Links to those sites stay `Media`,
+/// which that edition refuses, and any other page is tried as a file.
+pub const FILES_ONLY: bool = cfg!(feature = "play");
+
+pub const FILES_ONLY_REFUSAL: &str =
+    "This edition downloads files that websites offer. It does not download from streaming sites.";
+
+fn files_only(kind: LinkKind, url: &str) -> LinkKind {
+    let on_media_site = url::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(is_media_host))
+        .unwrap_or(false);
+    match kind {
+        LinkKind::Media if !on_media_site => LinkKind::File,
+        other => other,
+    }
+}
+
+pub fn classify(input: &str) -> LinkKind {
+    let kind = classify_any(input);
+    if FILES_ONLY { files_only(kind, input) } else { kind }
+}
+
+/// A `.torrent` file on this computer, dropped on the window or opened with
+/// the app.
+fn is_local_torrent(text: &str) -> bool {
+    let path = std::path::Path::new(text);
+    path.is_absolute() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) && path.is_file()
+}
+
 /// Classifies what the person pasted. Never fails: anything that is not a
 /// usable link is treated as a search.
-pub fn classify(input: &str) -> LinkKind {
+fn classify_any(input: &str) -> LinkKind {
     let text = input.trim();
     if text.is_empty() {
         return LinkKind::Search;
+    }
+    if is_local_torrent(text) {
+        return LinkKind::Torrent;
     }
     // `get` rather than slicing: a non-ASCII paste must not panic here.
     if text.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:")) {
@@ -82,7 +120,7 @@ pub fn classify(input: &str) -> LinkKind {
     }
     match extension(url.path()).as_deref() {
         Some("torrent") => LinkKind::Torrent,
-        Some(ext) if FILE_EXTENSIONS.contains(&ext) => LinkKind::File,
+        Some(ext) if is_file_extension(ext) => LinkKind::File,
         // An ordinary page: yt-dlp's generic extractor finds embedded video,
         // and plays a direct file link through untouched if that is all it is.
         _ => LinkKind::Media,
@@ -127,6 +165,25 @@ mod tests {
         assert_eq!(classify("MAGNET:?xt=urn:btih:abcdef"), LinkKind::Torrent);
         assert_eq!(classify("https://example.org/debian.iso.torrent"), LinkKind::Torrent);
         assert_eq!(classify("ftp://ftp.example.org/pub/file.tar.gz"), LinkKind::Torrent);
+    }
+
+    #[test]
+    fn the_play_edition_takes_files_and_never_streaming_sites() {
+        let play = |url: &str| files_only(classify_any(url), url);
+        assert_eq!(play("https://example.org/download?id=5"), LinkKind::File);
+        assert_eq!(play("https://example.org/a.zip"), LinkKind::File);
+        for site in ["https://www.youtube.com/watch?v=abc", "https://youtu.be/abc", "https://vm.tiktok.com/Z/"] {
+            assert_eq!(play(site), LinkKind::Media, "{site}");
+        }
+    }
+
+    #[test]
+    fn a_torrent_file_on_disk_goes_to_aria2() {
+        let path = std::env::temp_dir().join(format!("udl-router-{}.torrent", std::process::id()));
+        assert_eq!(classify_any(path.to_str().unwrap()), LinkKind::Search, "missing file");
+        std::fs::write(&path, b"d4:infode").unwrap();
+        assert_eq!(classify_any(path.to_str().unwrap()), LinkKind::Torrent);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

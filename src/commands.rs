@@ -15,7 +15,6 @@ pub struct EngineSettings {
     pub connections: AtomicU32,
     /// Bytes per second across all downloads; 0 is unlimited.
     pub rate_limit: AtomicU64,
-    #[cfg(not(target_os = "android"))]
     pub limiter: Arc<crate::accel::Limiter>,
     /// Desktop: the browser whose login yt-dlp borrows for previews and
     /// link lookups (downloads carry it in their own options).
@@ -28,7 +27,6 @@ pub fn new_engine_settings() -> SharedEngineSettings {
     Arc::new(EngineSettings {
         connections: AtomicU32::new(DEFAULT_CONNECTIONS),
         rate_limit: AtomicU64::new(0),
-        #[cfg(not(target_os = "android"))]
         limiter: Arc::new(crate::accel::Limiter::new(0)),
         cookies_browser: std::sync::Mutex::new(None),
     })
@@ -77,7 +75,6 @@ pub fn set_engine_settings(
     let rate = speed_limit_kbps.min(10 * 1024 * 1024) * 1024;
     settings.connections.store(connections, Ordering::Relaxed);
     settings.rate_limit.store(rate, Ordering::Relaxed);
-    #[cfg(not(target_os = "android"))]
     settings.limiter.set_rate(rate);
     Ok(get_engine_settings(settings))
 }
@@ -248,6 +245,9 @@ pub async fn inspect_link<R: Runtime>(app: AppHandle<R>, url: String) -> Result<
             formats: Vec::new(),
         });
     }
+    if router::FILES_ONLY {
+        return Err(router::FILES_ONLY_REFUSAL.into());
+    }
     let args = vec![
         "-J".into(),
         "--flat-playlist".into(),
@@ -305,6 +305,9 @@ pub async fn search_media<R: Runtime>(
     query: String,
     source: Option<String>,
 ) -> Result<Vec<SearchHit>, String> {
+    if router::FILES_ONLY {
+        return Err(router::FILES_ONLY_REFUSAL.into());
+    }
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());

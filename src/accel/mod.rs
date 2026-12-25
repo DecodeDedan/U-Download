@@ -12,8 +12,9 @@ mod resume;
 
 pub use limiter::Limiter;
 use plan::Plan;
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, RANGE};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::StatusCode;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,7 +40,7 @@ pub const PIECE_CELLS: usize = 64;
 /// Weight of the newest sample in the speed average.
 const SPEED_SMOOTHING: f64 = 0.3;
 const USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) U-Download/4.0";
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) U-Download/4.1";
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -80,7 +81,12 @@ pub(crate) fn client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            let builder = reqwest::Client::builder();
+            // The default verifier needs a Java helper class on Android; the
+            // system's own certificates are readable as plain files.
+            #[cfg(target_os = "android")]
+            let builder = builder.tls_certs_only(android_system_certs()?);
+            builder
                 .user_agent(USER_AGENT)
                 .connect_timeout(CONNECT_TIMEOUT)
                 .pool_max_idle_per_host(MAX_CONNECTIONS as usize)
@@ -90,6 +96,23 @@ pub(crate) fn client() -> Result<&'static reqwest::Client, String> {
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+#[cfg(target_os = "android")]
+fn android_system_certs() -> Result<Vec<reqwest::Certificate>, String> {
+    // Android 14 moved them into an updatable module; older ones use /system.
+    for dir in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let certs: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| std::fs::read(entry.path()).ok())
+            .filter_map(|pem| reqwest::Certificate::from_pem(&pem).ok())
+            .collect();
+        if !certs.is_empty() {
+            return Ok(certs);
+        }
+    }
+    Err("This phone's certificate store could not be read".into())
 }
 
 fn backoff(failures: u32) -> Duration {
@@ -161,22 +184,70 @@ fn name_from_url(url: &reqwest::Url) -> Option<String> {
     (!decoded.is_empty()).then_some(decoded)
 }
 
-/// `folder/name`, or `folder/name (1).ext`, `(2)`... if that is taken.
-pub fn unique_path(folder: &Path, name: &str) -> PathBuf {
-    let first = folder.join(name);
-    if !first.exists() {
-        return first;
+/// `name`, then `name (1).ext`, `name (2).ext`...
+fn numbered(name: &str, n: u32) -> String {
+    if n == 0 {
+        return name.to_string();
     }
     let path = Path::new(name);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    let ext = path.extension().and_then(|s| s.to_str());
-    (1..)
-        .map(|n| match ext {
-            Some(ext) => folder.join(format!("{stem} ({n}).{ext}")),
-            None => folder.join(format!("{stem} ({n})")),
-        })
-        .find(|candidate| !candidate.exists())
-        .unwrap_or(first)
+    match path.extension().and_then(|s| s.to_str()) {
+        Some(ext) => format!("{stem} ({n}).{ext}"),
+        None => format!("{stem} ({n})"),
+    }
+}
+
+/// Partial files being written right now, by any download in this app.
+fn claimed_parts() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    static CLAIMED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    CLAIMED.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Sole use of one `.part` file, given back on drop.
+struct PartClaim {
+    name: String,
+    path: PathBuf,
+}
+
+impl PartClaim {
+    /// The first `name.part` nobody else is using: not another download here,
+    /// and not a file on disk unless it is this link's own unfinished one.
+    fn take(folder: &Path, name: &str, url: &str) -> PartClaim {
+        let mut claimed = claimed_parts();
+        let mut n = 0;
+        loop {
+            let name = numbered(name, n);
+            let path = folder.join(format!("{name}.part"));
+            let ours = || resume::belongs_to(&resume::sidecar_for(&path), url);
+            if !claimed.contains(&path) && (!path.exists() || ours()) {
+                claimed.insert(path.clone());
+                return PartClaim { name, path };
+            }
+            n += 1;
+        }
+    }
+
+    /// Moves the finished file to `folder/name`, numbered if that is taken.
+    /// Under the claims lock, so two downloads cannot pick one final name.
+    fn finish(&self, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+        let _claimed = claimed_parts();
+        let mut n = 0;
+        let target = loop {
+            let candidate = folder.join(numbered(name, n));
+            if !candidate.exists() {
+                break candidate;
+            }
+            n += 1;
+        };
+        std::fs::rename(&self.path, &target)?;
+        Ok(target)
+    }
+}
+
+impl Drop for PartClaim {
+    fn drop(&mut self) {
+        claimed_parts().remove(&self.path);
+    }
 }
 
 async fn probe(url: &reqwest::Url, cancel: &Cancel) -> Result<Probe, String> {
@@ -227,6 +298,17 @@ async fn probe(url: &reqwest::Url, cancel: &Cancel) -> Result<Probe, String> {
             .or_else(|| name_from_url(response.url()))
             .map(|n| sanitize_file_name(&n))
             .unwrap_or_else(|| "download".to_string());
+
+        // A login or landing page would otherwise be saved under the file's name.
+        let is_page = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"));
+        let lower = file_name.to_ascii_lowercase();
+        if status.is_success() && is_page && !lower.ends_with(".html") && !lower.ends_with(".htm") {
+            return Err("That link opens a web page, not a file".into());
+        }
 
         return match status {
             StatusCode::PARTIAL_CONTENT => {
@@ -462,21 +544,35 @@ where
         Err(_) if cancel.load(Ordering::Relaxed) => return Ok(Outcome::Cancelled),
         other => other?,
     };
-    let part = folder.join(format!("{}.part", probe.file_name));
-    let sidecar = resume::sidecar_for(&part);
+    let claim = PartClaim::take(folder, &probe.file_name, url.as_str());
+    let part = &claim.path;
+    let sidecar = resume::sidecar_for(part);
 
     let result = match (probe.ranged, probe.total) {
         (true, Some(total)) if total > 0 => {
-            ranged(&url, &part, &sidecar, total, &probe.file_name, settings, limiter, &cancel, &on_progress)
+            ranged(&url, part, &sidecar, total, &claim.name, settings, limiter, &cancel, &on_progress)
                 .await
         }
-        _ => single(&url, &part, probe.total, &probe.file_name, limiter, &cancel, &on_progress).await,
+        _ => {
+            // Marks the file as this link's, so a run that is killed does not
+            // leave one behind that the next run has to step around.
+            if let Err(e) = resume::save(&sidecar, url.as_str(), &Plan::new(1, 1, 1)) {
+                eprintln!("accel: could not mark {}: {e}", part.display());
+            }
+            let result = single(&url, part, probe.total, &claim.name, limiter, &cancel, &on_progress).await;
+            let done = matches!(result, Ok(Outcome::Done(_)));
+            remove_if_present(&sidecar);
+            if !done {
+                remove_if_present(part);
+            }
+            result
+        }
     }?;
 
     match result {
         Outcome::Done(_) => {
-            let final_path = unique_path(folder, &probe.file_name);
-            std::fs::rename(&part, &final_path)
+            let final_path = claim
+                .finish(folder, &probe.file_name)
                 .map_err(|e| format!("Could not finish the file: {e}"))?;
             Ok(Outcome::Done(final_path))
         }
@@ -484,15 +580,25 @@ where
     }
 }
 
-/// Deletes what a cancelled ranged download left behind: the partial file
-/// and its resume file.
-pub fn discard_partial(folder: &Path, file_name: &str) {
+/// Deletes what a cancelled ranged download of `url` left behind: the partial
+/// file and its resume file. Files that belong to anything else are kept.
+pub fn discard_partial(folder: &Path, file_name: &str, url: &str) {
     let part = folder.join(format!("{file_name}.part"));
-    for path in [resume::sidecar_for(&part), part] {
-        if let Err(e) = std::fs::remove_file(&path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("accel: could not remove {}: {e}", path.display());
-            }
+    // The engine records the link as reqwest spells it, not as it was typed.
+    let url = reqwest::Url::parse(url).map(String::from).unwrap_or_else(|_| url.to_string());
+    // Another download of the same link may have picked this file up.
+    let claimed = claimed_parts();
+    if claimed.contains(&part) || !resume::belongs_to(&resume::sidecar_for(&part), &url) {
+        return;
+    }
+    remove_if_present(&resume::sidecar_for(&part));
+    remove_if_present(&part);
+}
+
+fn remove_if_present(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("accel: could not remove {}: {e}", path.display());
         }
     }
 }
@@ -584,6 +690,9 @@ where
         let plan = shared.lock().clone();
         resume::save(sidecar, url.as_str(), &plan).map_err(|e| format!("Could not save progress: {e}"))
     };
+    // At once, not at the first tick: the file is already full size, and without
+    // its resume file a crash now would leave it behind as nobody's.
+    checkpoint(&shared)?;
     let report = |shared: &Ranged, speed: u64| {
         let plan = shared.lock();
         let downloaded = plan.written();
@@ -627,11 +736,7 @@ where
     if shared.lock().is_complete() {
         shared.file.sync_all().map_err(|e| format!("Could not finish the file: {e}"))?;
         report(&shared, 0);
-        if let Err(e) = std::fs::remove_file(sidecar) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("accel: could not remove {}: {e}", sidecar.display());
-            }
-        }
+        remove_if_present(sidecar);
         return Ok(Outcome::Done(part.to_path_buf()));
     }
 
@@ -673,10 +778,6 @@ where
     let mut last_report = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            if let Err(e) = std::fs::remove_file(part) {
-                eprintln!("accel: could not remove {}: {e}", part.display());
-            }
             return Ok(Outcome::Cancelled);
         }
         let chunk = tokio::time::timeout(STALL_TIMEOUT, response.chunk())
@@ -839,6 +940,69 @@ mod tests {
         let (second, _) = fetch(&server.url, &dir, &settings(2)).await;
         assert_eq!(first.unwrap(), Outcome::Done(dir.join("sample.bin")));
         assert_eq!(second.unwrap(), Outcome::Done(dir.join("sample (1).bin")));
+    }
+
+    // Two servers naming their file `sample.bin` used to share one `.part`.
+    #[tokio::test]
+    async fn two_downloads_with_one_name_never_share_a_partial_file() {
+        let (a, b) = (3 * 1024 * 1024, 2 * 1024 * 1024 + 9);
+        let slow = |size| ServeOptions { size, per_connection_bps: 1024 * 1024, ..Default::default() };
+        let (one, two) = (serve(slow(a)).unwrap(), serve(slow(b)).unwrap());
+        let dir = temp_dir("collide");
+        let s = settings(4);
+        let ((first, _), (second, _)) =
+            tokio::join!(fetch(&one.url, &dir, &s), fetch(&two.url, &dir, &s));
+        let (Outcome::Done(first), Outcome::Done(second)) = (first.unwrap(), second.unwrap()) else {
+            panic!("not done")
+        };
+        assert_ne!(first, second);
+        assert_every_byte(&first, a);
+        assert_every_byte(&second, b);
+    }
+
+    // Pause a download, add the same link again, cancel the first: the second
+    // is using the first one's file by then.
+    #[test]
+    fn cancelling_one_download_keeps_the_file_another_is_using() {
+        let dir = temp_dir("shared-link");
+        let url = "https://a.example/x.bin";
+        let part = dir.join("x.bin.part");
+        std::fs::write(&part, b"bytes").unwrap();
+        resume::save(&resume::sidecar_for(&part), url, &Plan::new(5, 1, 5)).unwrap();
+
+        let claim = PartClaim::take(&dir, "x.bin", url);
+        assert_eq!(claim.path, part);
+        discard_partial(&dir, "x.bin", url);
+        assert!(part.exists());
+
+        drop(claim);
+        discard_partial(&dir, "x.bin", "https://b.example/x.bin");
+        assert!(part.exists(), "another link's file");
+        discard_partial(&dir, "x.bin", url);
+        assert!(!part.exists());
+    }
+
+    #[tokio::test]
+    async fn a_killed_single_connection_download_leaves_nothing_to_step_around() {
+        let server = serve(ServeOptions { size: 4096, ranges: false, ..Default::default() }).unwrap();
+        let dir = temp_dir("single-killed");
+        let part = dir.join("sample.bin.part");
+        std::fs::write(&part, b"half").unwrap();
+        resume::save(&resume::sidecar_for(&part), &server.url, &Plan::new(1, 1, 1)).unwrap();
+        let (out, _) = fetch(&server.url, &dir, &settings(1)).await;
+        assert_eq!(out.unwrap(), Outcome::Done(dir.join("sample.bin")));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    // Firefox also calls its unfinished downloads `<name>.part`.
+    #[tokio::test]
+    async fn leaves_another_programs_partial_file_alone() {
+        let server = serve(ServeOptions { size: 4096, ..Default::default() }).unwrap();
+        let dir = temp_dir("foreign");
+        std::fs::write(dir.join("sample.bin.part"), b"not ours").unwrap();
+        let (out, _) = fetch(&server.url, &dir, &settings(2)).await;
+        assert!(matches!(out.unwrap(), Outcome::Done(_)));
+        assert_eq!(std::fs::read(dir.join("sample.bin.part")).unwrap(), b"not ours");
     }
 
     #[tokio::test]

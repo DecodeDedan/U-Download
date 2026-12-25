@@ -4,6 +4,8 @@
   "description": "Root of the Tauri app. The interface lives in web/; these scripts forward there so the Tauri CLI and the Android Gradle build (which runs `npm run -- tauri ...` here) work from this folder.",
   "scripts": {
     "tauri": "npm --prefix web exec -- tauri",
+    "android:full": "npm run tauri -- android build --apk --target aarch64 --target armv7",
+    "android:play": "bash scripts/build-play.sh",
     "build": "npm --prefix web run build",
     "dev": "npm --prefix web run dev"
   }

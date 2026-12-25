@@ -12,7 +12,7 @@ describe("sanitizeSettings", () => {
       connections: 500,
       concurrency: 0,
       theme: "neon",
-      options: { cookies_browser: "netscape", audio_format: "exe", subtitle_langs: "en --exec x" },
+      options: { cookies_browser: "netscape", audio_format: "exe", file_naming: "../../%(title)s", subtitle_langs: "en --exec x" },
     });
     expect(s.connections).toBe(16);
     expect(s.concurrency).toBe(3);
@@ -20,6 +20,7 @@ describe("sanitizeSettings", () => {
     expect(s.options.cookies_browser).toBeNull();
     expect(s.options.audio_format).toBe("mp3");
     expect(s.options.subtitle_langs).toBe("en.*");
+    expect(s.options.file_naming).toBe("title");
   });
 
   it("keeps valid choices", () => {

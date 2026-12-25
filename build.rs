@@ -21,6 +21,16 @@ fn main() {
     // Android's yt-dlp, ffmpeg and aria2c ship inside the youtubedl-android
     // engine (crates/tauri-plugin-udl-engine); there is nothing to bundle.
     if target_os == "android" {
+        // Gradle picks the engine from UDL_EDITION and Rust from the `play`
+        // feature. A mismatch would put yt-dlp in the Play build, or ship an
+        // app whose interface expects an engine that is not there.
+        println!("cargo:rerun-if-env-changed=UDL_EDITION");
+        let gradle_play = env::var("UDL_EDITION").is_ok_and(|e| e == "play");
+        let rust_play = env::var_os("CARGO_FEATURE_PLAY").is_some();
+        assert!(
+            gradle_play == rust_play,
+            "UDL_EDITION=play and `--features play` go together; use `npm run android:play`"
+        );
         tauri_build::build();
         return;
     }

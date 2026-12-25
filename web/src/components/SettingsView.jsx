@@ -1,5 +1,16 @@
 import { useState } from "react";
-import { AUDIO_FORMATS, BROWSERS, MAX_CONCURRENCY, MAX_CONNECTIONS } from "../lib/settings";
+import { filesOnly } from "../lib/edition";
+import { AUDIO_FORMATS, BROWSERS, FILE_NAMINGS, MAX_CONCURRENCY, MAX_CONNECTIONS } from "../lib/settings";
+
+// Google Play requires the policy to be reachable from inside the app.
+const PRIVACY_URL = "https://u-download.vercel.app/privacy";
+
+const NAMING_LABELS = {
+  title: "Title",
+  channel_title: "Channel - Title",
+  date_title: "Date Title",
+  title_id: "Title [ID]",
+};
 
 function Toggle({ label, help, checked, onChange, disabled }) {
   return (
@@ -35,7 +46,7 @@ function Range({ label, help, value, min, max, step = 1, unit, onChange }) {
   );
 }
 
-export default function SettingsView({ settings, onChange, isAndroid, appVersion, onCheckEngine, engineReport }) {
+export default function SettingsView({ settings, onChange, isAndroid, appVersion, onCheckEngine, onUpdateEngine, engineBusy, engineReport, onOpenLink }) {
   const [limitText, setLimitText] = useState(settings.speedLimitKbps ? String(settings.speedLimitKbps) : "");
   const set = (patch) => onChange({ ...settings, ...patch });
   const setOption = (patch) => onChange({ ...settings, options: { ...settings.options, ...patch } });
@@ -57,7 +68,7 @@ export default function SettingsView({ settings, onChange, isAndroid, appVersion
         <h3 className="group-title">Speed</h3>
         <Range
           label="Connections per file"
-          help={isAndroid ? "Used by the desktop engine; the phone engine opens 16." : "How many parts of one file download at once."}
+          help="How many parts of one file download at once."
           value={settings.connections}
           min={1}
           max={MAX_CONNECTIONS}
@@ -88,7 +99,7 @@ export default function SettingsView({ settings, onChange, isAndroid, appVersion
         </label>
       </div>
 
-      <div className="settings__group">
+      {!filesOnly && <div className="settings__group">
         <h3 className="group-title">Videos</h3>
         <Toggle
           label="No watermarks"
@@ -125,6 +136,15 @@ export default function SettingsView({ settings, onChange, isAndroid, appVersion
             {AUDIO_FORMATS.map((f) => <option key={f} value={f}>{f.toUpperCase()}</option>)}
           </select>
         </label>
+        <label className="setting">
+          <span className="setting__text">
+            <span className="setting__label">File names</span>
+            <span className="setting__help">How saved videos are named.</span>
+          </span>
+          <select className="select select--sm" value={o.file_naming} onChange={(e) => setOption({ file_naming: e.target.value })}>
+            {FILE_NAMINGS.map((n) => <option key={n} value={n}>{NAMING_LABELS[n]}</option>)}
+          </select>
+        </label>
         {!isAndroid && (
           <label className="setting">
             <span className="setting__text">
@@ -141,20 +161,31 @@ export default function SettingsView({ settings, onChange, isAndroid, appVersion
             </select>
           </label>
         )}
-      </div>
+      </div>}
 
       <div className="settings__group">
         <h3 className="group-title">App</h3>
         <Toggle label="Dark theme" checked={settings.theme === "dark"} onChange={(v) => set({ theme: v ? "dark" : "light" })} />
         <Toggle label="Sounds" help="A chime when a download ends or fails." checked={settings.sound} onChange={(v) => set({ sound: v })} />
-        <div className="setting">
+        <Toggle label="Notice copied links" help="Offers a link you copied when you come back to the app." checked={settings.watchClipboard} onChange={(v) => set({ watchClipboard: v })} />
+        {!filesOnly && <div className="setting">
           <span className="setting__text">
             <span className="setting__label">Download engines</span>
-            <span className="setting__help">Checks yt-dlp, aria2, ffmpeg and the rest.</span>
+            <span className="setting__help">If a site stops working, update first. Updates also run by themselves.</span>
           </span>
-          <button type="button" className="btn btn-sm btn-secondary" onClick={onCheckEngine}>Check</button>
-        </div>
+          <button type="button" className="btn btn-sm btn-quiet" onClick={onCheckEngine} disabled={engineBusy}>Check</button>
+          <button type="button" className="btn btn-sm btn-secondary" onClick={onUpdateEngine} disabled={engineBusy} aria-busy={engineBusy}>
+            {engineBusy ? "Updating…" : "Update"}
+          </button>
+        </div>}
         {engineReport && <pre className="report" aria-live="polite">{engineReport}</pre>}
+        <div className="setting">
+          <span className="setting__text">
+            <span className="setting__label">Privacy policy</span>
+            <span className="setting__help">What stays on your device, and what the app connects to.</span>
+          </span>
+          <button type="button" className="btn btn-sm btn-quiet" onClick={() => onOpenLink(PRIVACY_URL)}>Read</button>
+        </div>
         <p className="setting__help">U-Download {appVersion || ""}</p>
       </div>
     </section>

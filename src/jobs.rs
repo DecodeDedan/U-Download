@@ -106,10 +106,11 @@ impl Job {
         Job { kind, options, ..self }
     }
 
-    /// Whether pausing keeps the bytes already fetched. The native engine
-    /// leaves a resume file; a killed yt-dlp or aria2c run starts over.
+    /// Whether pausing keeps the bytes already fetched. Every engine leaves
+    /// a partial file it can carry on from, except ffmpeg, which cuts trimmed
+    /// videos and has to start over.
     pub fn resumes_in_place(&self) -> bool {
-        self.kind == LinkKind::File
+        self.trim.is_none()
     }
 }
 
@@ -121,6 +122,9 @@ pub struct JobHandle {
     pub job: Job,
     pub child: Option<std::process::Child>,
     pub stop: Option<StopFlag>,
+    /// A thread is still working on this job, or still winding down after a
+    /// pause. Resuming waits for it, so two runs never share one job.
+    pub running: bool,
 }
 
 #[derive(Default)]
@@ -138,8 +142,66 @@ impl JobRegistry {
     pub fn insert(&mut self, job: Job) -> JobId {
         let id = job.id.clone();
         self.order.push(id.clone());
-        self.handles.insert(id.clone(), JobHandle { job, child: None, stop: None });
+        self.handles.insert(id.clone(), JobHandle { job, child: None, stop: None, running: false });
         id
+    }
+
+    /// Whether a thread is still working on this job, whatever its status says.
+    pub fn has_run(&self, id: &JobId) -> bool {
+        self.handles.get(id).is_some_and(|h| h.running)
+    }
+
+    pub fn set_running(&mut self, id: &JobId, running: bool) {
+        if let Some(h) = self.handles.get_mut(id) {
+            h.running = running;
+        }
+    }
+
+    /// Puts a saved list back. Whatever was unfinished returns paused, so
+    /// opening the app never starts using the network by itself.
+    pub fn restore(&mut self, saved: Vec<Job>) {
+        for mut job in saved {
+            // The id names the folder a cancel deletes, so a damaged or edited
+            // list must not be able to point it anywhere else.
+            if uuid::Uuid::parse_str(&job.id).is_err() {
+                eprintln!("session: skipped a saved download with a bad id");
+                continue;
+            }
+            if !job.status.is_terminal() {
+                job.status = JobStatus::Paused;
+                job.progress.speed_bytes_per_sec = 0;
+                job.progress.eta_seconds = None;
+                job.progress.connections = 0;
+            }
+            self.insert(job);
+        }
+    }
+
+    /// Takes one job off the list. Refused while it is still working.
+    pub fn remove(&mut self, id: &JobId) -> bool {
+        let removable = self.handles.get(id).is_some_and(|h| h.job.status.is_terminal());
+        if removable {
+            self.handles.remove(id);
+            self.order.retain(|other| other != id);
+        }
+        removable
+    }
+
+    /// Pauses everything for quitting and hands back the processes to end.
+    /// They run in their own groups, so they would outlive the app.
+    #[must_use]
+    pub fn stop_all(&mut self) -> Vec<std::process::Child> {
+        self.handles
+            .values_mut()
+            .filter(|h| !h.job.status.is_terminal())
+            .filter_map(|h| {
+                h.job.status = JobStatus::Paused;
+                if let Some(stop) = h.stop.take() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                h.child.take()
+            })
+            .collect()
     }
 
     pub fn get(&self, id: &JobId) -> Option<Job> {
@@ -241,7 +303,6 @@ impl JobRegistry {
     /// die. The reap itself cannot be dropped — `Child` does not reap on
     /// drop, and skipping it leaves a zombie until the app exits.
     /// Hands a native-engine job its stop flag; `cancel` raises it.
-    #[cfg_attr(target_os = "android", allow(dead_code))] // The native engine is desktop-only.
     pub fn attach_stop(&mut self, id: &JobId, stop: StopFlag) {
         if let Some(h) = self.handles.get_mut(id) {
             h.stop = Some(stop);
@@ -291,7 +352,7 @@ impl JobRegistry {
             .filter(|id| {
                 self.handles
                     .get(*id)
-                    .map(|h| h.job.status == JobStatus::Queued)
+                    .map(|h| h.job.status == JobStatus::Queued && !h.running)
                     .unwrap_or(false)
             })
             .cloned()

@@ -475,6 +475,26 @@ body {
   grid-template-columns: minmax(0, 1fr) auto;
 }
 
+/* One column on every width: long file names need the room. */
+.page-files,
+.preview.page-files {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.page-files .preview__controls {
+  justify-content: space-between;
+}
+
+.playlist__item.page-files__item {
+  grid-template-columns: auto minmax(0, 1fr);
+  min-height: 2.75rem;
+}
+
+/* Wrapped, never cut: the ending is what tells an MP4 from an AVI. */
+.page-files__name {
+  overflow-wrap: anywhere;
+}
+
 .preview__thumb {
   width: 8.5rem;
   aspect-ratio: 16 / 9;
@@ -858,7 +878,10 @@ body {
   letter-spacing: var(--tracking-xl);
 }
 
-.tasks__head .btn-quiet {
+.tasks__bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
   margin-left: auto;
 }
 

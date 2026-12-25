@@ -119,6 +119,28 @@ impl<R: Runtime> Engine<R> {
         }
     }
 
+    /// Drops a cancel for `job_id` that never met a running process.
+    pub fn forget_cancel(&self, job_id: &str) {
+        let payload = serde_json::json!({ "jobId": job_id });
+        if let Err(e) = self.handle.run_mobile_plugin::<serde_json::Value>("forgetCancel", payload) {
+            eprintln!("[udl-engine] forgetCancel {job_id} failed: {e}");
+        }
+    }
+
+    /// Keeps the app running in the background until the guard is dropped.
+    pub fn keep_awake(&self) -> Awake<R> {
+        call_empty(&self.handle, "keepAwake");
+        Awake { handle: self.handle.clone() }
+    }
+
+    /// Opens a finished file in whichever app the phone uses for it.
+    pub fn open_file(&self, path: &str) -> Result<(), String> {
+        self.handle
+            .run_mobile_plugin::<serde_json::Value>("openFile", serde_json::json!({ "path": path }))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// Makes a finished file visible to the gallery and music apps.
     pub fn scan_media(&self, path: &str) {
         let payload = serde_json::json!({ "path": path });
@@ -156,6 +178,23 @@ impl<R: Runtime> Engine<R> {
             .ok()
             .and_then(|p| p.text)
             .and_then(|text| extract_url(&text))
+    }
+}
+
+/// See [`Engine::keep_awake`].
+pub struct Awake<R: Runtime> {
+    handle: PluginHandle<R>,
+}
+
+impl<R: Runtime> Drop for Awake<R> {
+    fn drop(&mut self) {
+        call_empty(&self.handle, "letSleep");
+    }
+}
+
+fn call_empty<R: Runtime>(handle: &PluginHandle<R>, command: &str) {
+    if let Err(e) = handle.run_mobile_plugin::<serde_json::Value>(command, ()) {
+        eprintln!("[udl-engine] {command} failed: {e}");
     }
 }
 

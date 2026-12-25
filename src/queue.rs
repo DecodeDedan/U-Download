@@ -21,6 +21,7 @@ pub fn claim_next(reg: &mut JobRegistry, concurrency: usize) -> Vec<JobId> {
     let claimed = next_dispatchable(reg, concurrency);
     for id in &claimed {
         reg.set_status(id, JobStatus::Probing);
+        reg.set_running(id, true);
     }
     claimed
 }
@@ -53,9 +54,9 @@ pub fn still_running(reg: &JobRegistry, id: &JobId) -> bool {
     reg.get(id).map(|job| job.status) == Some(JobStatus::Downloading)
 }
 
-/// Pauses a job. There is no process-level suspend: a job that is already
-/// downloading is killed outright and its progress discarded, so resuming
-/// restarts it from zero. The UI must present it that way.
+/// Pauses a job. There is no process-level suspend: a running download is
+/// stopped, and resuming carries on from its partial file. Trimmed videos have
+/// none (`Job::resumes_in_place`), so their progress goes back to zero.
 pub fn pause(reg: &mut JobRegistry, id: &JobId) {
     let status = match reg.get(id) {
         Some(job) => job.status,
@@ -152,8 +153,14 @@ mod tests {
 
     // Spec section 4.4: pause is non-suspending — an in-flight job is killed.
     #[test]
-    fn pausing_a_downloading_job_cancels_it_and_resets_progress() {
-        let (mut reg, ids) = reg_with(1);
+    fn pausing_a_trimmed_video_resets_its_progress() {
+        let mut reg = JobRegistry::new();
+        let ids = [reg.insert(Job::new(
+            "https://example.com/v".to_string(),
+            FormatChoice::Quick { kind: MediaKind::Mp4, height: None },
+            Some(crate::ytdlp::TrimRange { start: 1.0, end: 2.0 }),
+            "/out".to_string(),
+        ))];
         reg.set_status(&ids[0], JobStatus::Downloading);
         reg.update_progress(&ids[0], crate::jobs::JobProgress { percentage: 55.0, ..Default::default() });
 
@@ -161,7 +168,16 @@ mod tests {
 
         let job = reg.get(&ids[0]).unwrap();
         assert_eq!(job.status, JobStatus::Paused);
-        assert_eq!(job.progress.percentage, 0.0, "progress is not preserved across pause");
+        assert_eq!(job.progress.percentage, 0.0, "a cut starts over");
+    }
+
+    #[test]
+    fn pausing_an_untrimmed_download_keeps_its_progress() {
+        let (mut reg, ids) = reg_with(1);
+        reg.set_status(&ids[0], JobStatus::Downloading);
+        reg.update_progress(&ids[0], crate::jobs::JobProgress { percentage: 55.0, ..Default::default() });
+        pause(&mut reg, &ids[0]);
+        assert_eq!(reg.get(&ids[0]).unwrap().progress.percentage, 55.0);
     }
 
     // The bug this exists to prevent: `pump` runs from every finishing job
@@ -290,6 +306,39 @@ mod tests {
         reg.set_status(&ids[0], JobStatus::Done);
         reg.set_status(&ids[1], JobStatus::Failed);
         assert_eq!(next_dispatchable(&reg, 4), vec![ids[2].clone()]);
+    }
+
+    // The paused run reports by job id, so a second run started before it has
+    // ended would be reported on by both.
+    #[test]
+    fn a_quick_resume_waits_for_the_paused_run_to_end() {
+        let (mut reg, _) = reg_with(1);
+        let id = claim_next(&mut reg, 1).remove(0);
+        promote_to_downloading(&mut reg, &id);
+        pause(&mut reg, &id);
+        resume(&mut reg, &id);
+        assert!(claim_next(&mut reg, 1).is_empty());
+        reg.set_running(&id, false);
+        assert_eq!(claim_next(&mut reg, 1), vec![id]);
+    }
+
+    #[test]
+    fn quitting_pauses_unfinished_jobs_and_leaves_finished_ones() {
+        let (mut reg, ids) = reg_with(3);
+        reg.set_status(&ids[0], JobStatus::Downloading);
+        reg.set_status(&ids[1], JobStatus::Done);
+        assert!(reg.stop_all().is_empty());
+        let status = |i: usize| reg.get(&ids[i]).unwrap().status;
+        assert_eq!([status(0), status(1), status(2)], [JobStatus::Paused, JobStatus::Done, JobStatus::Paused]);
+    }
+
+    #[test]
+    fn only_finished_jobs_can_be_removed() {
+        let (mut reg, ids) = reg_with(2);
+        reg.set_status(&ids[0], JobStatus::Failed);
+        assert!(reg.remove(&ids[0]));
+        assert!(!reg.remove(&ids[1]));
+        assert_eq!(reg.list().len(), 1);
     }
 
     // A finished job's real outcome must never be silently rewritten to

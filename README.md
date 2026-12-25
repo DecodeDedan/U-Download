@@ -1,8 +1,8 @@
 # U‑Download
 
-**Fast, beautiful YouTube downloader with ZERO dependencies!** ✨
+**Videos, files and torrents in one app, with ZERO dependencies!** ✨
 
-Download YouTube videos and audio instantly - no installation of external tools required. Everything you need is bundled right in the app.
+Paste a video page, a direct file link, a torrent or a magnet link - no installation of external tools required. Everything you need is bundled right in the app.
 
 ## ⚡ What Makes U-Download Special
 
@@ -12,15 +12,17 @@ Download YouTube videos and audio instantly - no installation of external tools 
 - 🎨 **Cross-Platform**: Works on Linux, Windows, and macOS
 - 🎵 **Flexible Formats**: Download as MP4 video or MP3 audio
 - ✂️ **Precise Trimming**: Cut videos with per-second accuracy
+- ⏯️ **Pick Up Where You Stopped**: Pause, quit or restart; downloads carry on from their last byte
+- 📋 **Whole Lists at Once**: Paste many links and they all queue; drop `.torrent` files on the window
 - 📊 **Live Progress**: Real-time speed, ETA, and progress tracking
 
 ## 📥 Download & Install
 
-**Latest Version: v4.0.0** (November 2026)
+**Latest Version: v4.1.0** (December 2026)
 
 ### Quick Links
 - **Latest Release**: https://github.com/DecodeDedan/U-Download/releases/latest
-- **v4.0.0 Release**: https://github.com/DecodeDedan/U-Download/releases/tag/v4.0.0
+- **v4.1.0 Release**: https://github.com/DecodeDedan/U-Download/releases/tag/v4.1.0
 
 ### Installation by Platform
 
@@ -107,7 +109,7 @@ The app tells you when a new version is out, and keeps its download engine
 ### Technical
 - **Zero Installation Required**: All tools bundled (no PATH configuration needed)
 - **Multi-threaded Downloads**: aria2c with 16 connections for maximum speed
-- **Latest YouTube Support**: yt-dlp 2025.09.26 with current API compatibility
+- **Stays Current**: yt-dlp updates itself between releases (or press Update in Settings)
 - **Cross-Platform**: Native installers for all major operating systems
 
 ## 🚀 How to Use
@@ -128,19 +130,14 @@ The app tells you when a new version is out, and keeps its download engine
 
 ### First Time Setup
 
-On first launch, the app will verify bundled binaries (yt-dlp, aria2c, ffmpeg). You should see:
-- ✅ yt-dlp: 2025.09.26
-- ✅ aria2c: 1.37.0  
-- ✅ FFmpeg: 7.0.2-static
-
-If all show ✅, you're ready to download!
+On first launch, the app will verify bundled binaries (yt-dlp, aria2c, ffmpeg). Settings → Download engines → **Check** lists each one; if all show ✅, you're ready to download!
 
 ## 🔧 Troubleshooting
 
 ### Common Issues
 
 **"Download failed" or "Format not available"**
-- YouTube may have updated their API - check for U-Download updates
+- The site may have changed - press **Update** next to "Download engines" in Settings
 - Try a different quality setting
 - Ensure you have a stable internet connection
 
@@ -185,12 +182,12 @@ The `yt-dlp`, `ffmpeg`, and `aria2c` binaries bundled into releases are **not** 
 scripts/fetch-binaries.sh
 ```
 
-This detects your platform automatically and downloads the three binaries into `src-tauri/binaries/<platform>/`. Pass a platform name (e.g. `linux-arm64`) to cross-fetch for another target, or `--force` to re-download. See `scripts/fetch-binaries.sh --help` for details. Once fetched, `npm run tauri dev` / `npm run tauri build` will find and bundle them exactly as before — end users of a built release still get everything bundled with zero extra setup.
+This detects your platform automatically and downloads the three binaries into `binaries/<platform>/`. Pass a platform name (e.g. `linux-arm64`) to cross-fetch for another target, or `--force` to re-download. See `scripts/fetch-binaries.sh --help` for details. Once fetched, `npm run tauri dev` / `npm run tauri build` will find and bundle them exactly as before — end users of a built release still get everything bundled with zero extra setup.
 
 ## 🔒 Privacy & Security
 
 - **No Telemetry**: We don't track or collect any data
-- **No Network Calls**: Except to download videos (yt-dlp → YouTube directly)
+- **No Hidden Network Calls**: Only your downloads, update checks with GitHub, and SponsorBlock if you turn it on
 - **Open Source**: Full source code available for review
 - **Local Processing**: All downloads and trimming happen on your machine
 
