@@ -181,8 +181,12 @@ extract_archive() {
     *.zip)
       if command -v unzip >/dev/null 2>&1; then
         unzip -oq "$archive" -d "$outdir"
+      elif [ -x "${SYSTEMROOT:-/nonexistent}/System32/tar.exe" ]; then
+        # Windows' own tar is bsdtar, which reads zip. The `tar` on Git Bash's
+        # PATH is GNU tar, which does not.
+        "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$archive")" -C "$(cygpath -w "$outdir")"
       else
-        # bsdtar (present on macOS and Git-for-Windows) can also extract zip.
+        # macOS ships bsdtar as `tar`.
         tar -xf "$archive" -C "$outdir"
       fi
       ;;
